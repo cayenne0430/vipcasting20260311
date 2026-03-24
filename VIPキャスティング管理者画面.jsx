@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { supabase, isSupabaseConfigured } from "./src/lib/supabase";
 
 function GlobalStyle() {
@@ -1276,10 +1276,30 @@ function AdminDealsPage({ navigate, role, setRole, addAuditLog, refSellers, refD
   const safeRefDeals = refDeals || [];
   const safeRefLedger_d = refLedger || [];
   const safeRefSettings = refSettings || {};
+  const isMock = !isSupabaseConfigured();
   const [deals, setDeals] = useState(ADMIN_DEALS);
   const [mediationDeal, setMediationDeal] = useState(null);
   const [mediationResult, setMediationResult] = useState(null);
   const [showRefDeals, setShowRefDeals] = useState(true);
+  useEffect(() => {
+    if (isMock) return;
+    (async function() {
+      var { data } = await supabase.from("deals").select("*, projects(title, platform), buyer:buyer_id(display_name), seller:seller_id(display_name)").order("created_at", { ascending: false });
+      if (data && data.length > 0) {
+        var statusMap = { pending:"進行中", in_progress:"進行中", delivered:"検収中", completed:"完了", cancelled:"キャンセル", reported:"通報あり" };
+        var colorMap = { pending:"#f59e0b", in_progress:"#3b82f6", delivered:"#7c3aed", completed:"#10b981", cancelled:"#ef4444", reported:"#ef4444" };
+        setDeals(data.map(function(d) {
+          return {
+            id: d.id, campaign: d.projects?.title || "", buyer: d.buyer?.display_name || "",
+            seller: d.seller?.display_name || "", amount: d.amount || 0,
+            escrow: d.escrow_status || "正常",
+            status: statusMap[d.status] || d.status, statusColor: colorMap[d.status] || "#6b7280",
+            mediation: d.status === "reported",
+          };
+        }));
+      }
+    })();
+  }, []);
   const [feeRateInput, setFeeRateInput] = useState(String(Math.round((safeRefSettings.feeRate||0.30)*100)));
   const [shareRateInput, setShareRateInput] = useState(String(Math.round((safeRefSettings.referralShareRate||0.20)*100)));
   const [toast, setToast] = useState("");
@@ -1288,9 +1308,14 @@ function AdminDealsPage({ navigate, role, setRole, addAuditLog, refSellers, refD
   function calcFee(amount) { return Math.max(Math.floor(amount * (safeRefSettings.feeRate||0.30)), 3000); }
   function calcReward(amount) { return Math.floor(calcFee(amount) * (safeRefSettings.referralShareRate||0.20)); }
 
-  function doMediation(action) {
+  async function doMediation(action) {
     const label = { hold:"支払い保留", partial:"部分返金", reset:"差戻しリセット", cancel:"強制キャンセル" }[action];
     setDeals(function(prev) { return prev.map(function(d) { return d.id===mediationDeal.id ? {...d, status:"調停処理済", statusColor:"#6b7280", mediation:false} : d; }); });
+    if (!isMock) {
+      var newStatus = action === "cancel" ? "cancelled" : "mediated";
+      await supabase.from("deals").update({ status: newStatus, escrow_status: action === "hold" ? "保留中" : undefined }).eq("id", mediationDeal.id);
+      await supabase.from("audit_logs").insert({ action: "調停処理", target: "取引 " + mediationDeal.id, detail: label + "を実行" });
+    }
     addAuditLog({ type:"調停処理", target:`取引 ${mediationDeal.id}`, detail:`${label}を実行` });
     setMediationResult(label);
     setTimeout(function() { return setMediationResult(null); },2000);
@@ -1596,21 +1621,47 @@ function AdminDealsPage({ navigate, role, setRole, addAuditLog, refSellers, refD
 // PAGE: Admin Badge Reviews (審査キュー)
 // ═══════════════════════════════════════════════════════════
 function AdminReviewsPage({ navigate, role, setRole, addAuditLog }) {
+  var isMock = !isSupabaseConfigured();
   const [requests, setRequests] = useState(BADGE_REQUESTS);
   const [returnModal, setReturnModal] = useState(null);
   const [returnReason, setReturnReason] = useState(RETURN_TEMPLATES[0]);
   const [toast, setToast] = useState("");
   function showToast(msg) { setToast(msg); setTimeout(function() { return setToast(""); },2500); };
+  useEffect(function() {
+    if (isMock) return;
+    (async function() {
+      var { data } = await supabase.from("badge_requests").select("*, profiles(display_name, handle)").order("created_at", { ascending: false });
+      if (data && data.length > 0) {
+        setRequests(data.map(function(r) {
+          return {
+            id: r.id, user: r.profiles?.display_name || "", handle: r.profiles?.handle || "",
+            platform: r.platform || "Instagram", followers: r.follower_count || "0",
+            eng: r.engagement_rate || "0%", evidence: "📸",
+            status: r.status === "approved" ? "承認済み" : r.status === "rejected" ? "差し戻し" : "審査中",
+            submittedAt: new Date(r.created_at).toLocaleDateString("ja-JP"),
+          };
+        }));
+      }
+    })();
+  }, []);
 
-  function approve(id) {
+  async function approve(id) {
     const req = requests.find(function(r) { return r.id===id; });
     setRequests(function(prev) { return prev.map(function(r) { return r.id===id ? {...r, status:"承認済み"} : r; }); });
+    if (!isMock) {
+      await supabase.from("badge_requests").update({ status: "approved" }).eq("id", id);
+      await supabase.from("audit_logs").insert({ action: "badge_approve", target: req.user + " (" + req.platform + ")", detail: req.platform + "認証バッジを付与" });
+    }
     addAuditLog({ type:"バッジ承認", target:`${req.user} (${req.platform})`, detail:`${req.platform}認証バッジを付与` });
     showToast(`✅ ${req.user} の認証バッジを承認しました`);
   };
-  function doReturn() {
+  async function doReturn() {
     const req = requests.find(function(r) { return r.id===returnModal; });
     setRequests(function(prev) { return prev.map(function(r) { return r.id===returnModal ? {...r, status:"差し戻し"} : r; }); });
+    if (!isMock) {
+      await supabase.from("badge_requests").update({ status: "rejected", return_reason: returnReason }).eq("id", returnModal);
+      await supabase.from("audit_logs").insert({ action: "badge_reject", target: req.user + " (" + req.platform + ")", detail: "差し戻し: " + returnReason.substring(0, 30) + "…" });
+    }
     addAuditLog({ type:"バッジ差し戻し", target:`${req.user} (${req.platform})`, detail:`差し戻し: ${returnReason.substring(0,30)}…` });
     setReturnModal(null);
     showToast(`📩 ${req.user} に差し戻しを通知しました`);
@@ -1705,17 +1756,35 @@ function AdminReviewsPage({ navigate, role, setRole, addAuditLog }) {
 // PAGE: Admin Audit Log (監査ログ)
 // ═══════════════════════════════════════════════════════════
 function AdminAuditPage({ navigate, role, setRole, auditLogs, refLedger }) {
+  var isMock = !isSupabaseConfigured();
   const safeRefLedger = refLedger || [];
   const [dateFrom, setDateFrom] = useState("");
   const [typeFilter, setTypeFilter] = useState("すべて");
   const [opFilter, setOpFilter] = useState("すべて");
   const [toast, setToast] = useState("");
+  const [dbLogs, setDbLogs] = useState([]);
   function showToast(msg) { setToast(msg); setTimeout(function() { return setToast(""); },2500); };
+  useEffect(function() {
+    if (isMock) return;
+    (async function() {
+      var { data } = await supabase.from("audit_logs").select("*").order("created_at", { ascending: false }).limit(200);
+      if (data && data.length > 0) {
+        setDbLogs(data.map(function(l) {
+          return {
+            id: l.id, at: new Date(l.created_at).toLocaleString("ja-JP"),
+            op: l.operator || "Admin", type: l.action || "",
+            target: l.target || "", detail: l.detail || "",
+          };
+        }));
+      }
+    })();
+  }, []);
 
-  const allTypes = ["すべて", ...Array.from(new Set(auditLogs.map(function(l) { return l.type; })))];
-  const allOps   = ["すべて", ...Array.from(new Set(auditLogs.map(function(l) { return l.op; })))];
+  var effectiveLogs = dbLogs.length > 0 ? dbLogs : auditLogs;
+  const allTypes = ["すべて", ...Array.from(new Set(effectiveLogs.map(function(l) { return l.type; })))];
+  const allOps   = ["すべて", ...Array.from(new Set(effectiveLogs.map(function(l) { return l.op; })))];
 
-  const filtered = auditLogs.filter(function(l) {
+  const filtered = effectiveLogs.filter(function(l) {
     if (typeFilter!=="すべて" && l.type!==typeFilter) return false;
     if (opFilter!=="すべて" && l.op!==opFilter) return false;
     return true;
@@ -1730,7 +1799,7 @@ function AdminAuditPage({ navigate, role, setRole, auditLogs, refLedger }) {
         <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", marginBottom:20, flexWrap:"wrap", gap:12 }}>
           <div>
             <h1 className="font-serif" style={{ fontSize:25, fontWeight:600, color:"var(--navy)" }}>監査ログ</h1>
-            <p style={{ color:"var(--muted)", fontSize:12, marginTop:2 }}>{filtered.length}件のログ（全{auditLogs.length}件）</p>
+            <p style={{ color:"var(--muted)", fontSize:12, marginTop:2 }}>{filtered.length}件のログ（全{effectiveLogs.length}件）</p>
           </div>
           <button className="btn-ghost" style={{ padding:"9px 18px", borderRadius:8, fontSize:12, display:"flex", gap:6, alignItems:"center" }}
             onClick={function() { return showToast("📥 CSVエクスポートを開始しました（モック）"); }}>
@@ -1835,6 +1904,7 @@ function AdminAuditPage({ navigate, role, setRole, auditLogs, refLedger }) {
 // PAGE: Admin Ranking (検索順位管理)
 // ═══════════════════════════════════════════════════════════
 function AdminRankingPage({ navigate, role, setRole, addAuditLog }) {
+  var isMock = !isSupabaseConfigured();
   var canEdit = role === "Owner" || role === "Engineer";
 
   var [talents, setTalents] = useState(RANKING_TALENT_INIT);
@@ -1845,6 +1915,28 @@ function AdminRankingPage({ navigate, role, setRole, addAuditLog }) {
   var [query, setQuery] = useState("");
   var [platFilter, setPlatFilter] = useState("");
   var [visFilter, setVisFilter] = useState("");
+  useEffect(function() {
+    if (isMock) return;
+    (async function() {
+      // Load ranking scores
+      var { data: scores } = await supabase.from("ranking_scores").select("*, profiles(display_name, handle, platforms, gender, bio)").order("final_score", { ascending: false });
+      if (scores && scores.length > 0) {
+        setTalents(scores.map(function(s, i) {
+          var p = s.profiles || {};
+          var platform = (p.platforms && p.platforms[0]) ? p.platforms[0].name : "Instagram";
+          return {
+            id: s.id, profileId: s.profile_id, displayName: p.display_name || "",
+            handle: p.handle || "", platform: platform, followers: s.follower_count || 0,
+            baseScore: s.base_score || 0, manualPriorityScore: s.manual_priority_score || 0,
+            visibilityStatus: s.visibility === "public" ? "公開" : s.visibility === "secret" ? "シークレット" : "非公開",
+            badgeList: s.badges || [], kycStatus: s.kyc_status || "未提出",
+            updatedBy: s.updated_by || "—", updatedAt: s.updated_at ? new Date(s.updated_at).toLocaleString("ja-JP") : "—",
+            lastReason: s.last_reason || "",
+          };
+        }));
+      }
+    })();
+  }, []);
   var [badgeFilter, setBadgeFilter] = useState("");
   var [kycFilter, setKycFilter] = useState("");
   var [sortBy, setSortBy] = useState("rank");
@@ -1909,7 +2001,7 @@ function AdminRankingPage({ navigate, role, setRole, addAuditLog }) {
     setDrafts(function(prev) { var n = Object.assign({}, prev); delete n[id]; return n; });
     if (selectedId === id) setSelectedId(null);
   };
-  var handleSave = function(id) {
+  var handleSave = async function(id) {
     if (!canEdit) return;
     var d = drafts[id];
     if (!d) return;
@@ -1922,6 +2014,10 @@ function AdminRankingPage({ navigate, role, setRole, addAuditLog }) {
     var oldScore = talent.manualPriorityScore;
     var opName = role === "Owner" ? "Owner（田中）" : "Engineer（鈴木）";
     var now = "2026-03-06 " + ("0"+new Date().getHours()).slice(-2) + ":" + ("0"+new Date().getMinutes()).slice(-2);
+    if (!isMock) {
+      await supabase.from("ranking_scores").update({ manual_priority_score: score, last_reason: reason, updated_by: opName }).eq("id", id);
+      await supabase.from("audit_logs").insert({ action: "スコア変更", target: talent.displayName + " (" + talent.handle + ")", detail: "優先表示スコア " + oldScore + " → " + score + "（理由: " + reason + "）", operator: opName });
+    }
     setTalents(function(prev) {
       return prev.map(function(t) {
         if (t.id !== id) return t;

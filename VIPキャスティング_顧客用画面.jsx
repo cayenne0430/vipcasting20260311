@@ -645,19 +645,56 @@ function BuyerShell({ children, navigate, activePage, notifCount, menuOpenState,
   );
 };
 function BuyerDashboardPage({ navigate }) {
-  const kpiCards = [
+  const isMock = !isSupabaseConfigured();
+  const [kpiCards, setKpiCards] = useState([
     { label:"進行中の取引", value:"3", icon:"💼", color:"#3b82f6" },
     { label:"今月の支出", value:"¥550,000", icon:"💰", color:"#10b981" },
     { label:"募集中の案件", value:"2", icon:"📢", color:"#f59e0b" },
     { label:"承認待ち納品", value:"1", icon:"📦", color:"#ef4444" },
-  ];
+  ]);
+  const [deals, setDeals] = useState(DUMMY_DEALS);
+  const [notifs, setNotifs] = useState(DUMMY_NOTIFS);
+  const [userName, setUserName] = useState("山田");
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (!user) return;
+        const { data: profile } = await supabase.from("profiles").select("display_name").eq("id", user.id).single();
+        if (profile) setUserName(profile.display_name || "ユーザー");
+        // Load active deals
+        const { data: dealData } = await supabase.from("deals").select("*, seller:profiles!seller_id(display_name, handle)").eq("buyer_id", user.id).neq("status", "completed").neq("status", "cancelled").order("created_at", { ascending: false }).limit(5);
+        if (dealData && dealData.length) {
+          const statusMap = { pending:"承認待ち", accepted:"承認済み", in_progress:"進行中", delivered:"納品済み", revision:"差戻し", reviewing:"検収中" };
+          const colorMap = { pending:"#6b7280", accepted:"#10b981", in_progress:"#3b82f6", delivered:"#8b5cf6", revision:"#ef4444", reviewing:"#f59e0b" };
+          setDeals(dealData.map(d => ({ id: d.id.slice(0,8), campaign: d.project?.title || "取引", cast: d.seller?.display_name || "", platform: d.platform || "Instagram", status: statusMap[d.status] || d.status, statusColor: colorMap[d.status] || "#6b7280", amount: d.amount, deadline: d.deadline ? new Date(d.deadline).toLocaleDateString("ja-JP") : "" })));
+        }
+        // Load KPIs
+        const { count: activeDeals } = await supabase.from("deals").select("*", { count: "exact", head: true }).eq("buyer_id", user.id).in("status", ["in_progress", "delivered", "reviewing"]);
+        const { count: openProjects } = await supabase.from("projects").select("*", { count: "exact", head: true }).eq("buyer_id", user.id).eq("status", "open");
+        const { count: pendingDelivery } = await supabase.from("deals").select("*", { count: "exact", head: true }).eq("buyer_id", user.id).eq("status", "reviewing");
+        setKpiCards([
+          { label:"進行中の取引", value: String(activeDeals || 0), icon:"💼", color:"#3b82f6" },
+          { label:"今月の支出", value:"¥0", icon:"💰", color:"#10b981" },
+          { label:"募集中の案件", value: String(openProjects || 0), icon:"📢", color:"#f59e0b" },
+          { label:"承認待ち納品", value: String(pendingDelivery || 0), icon:"📦", color:"#ef4444" },
+        ]);
+        // Load notifications
+        const { data: notifData } = await supabase.from("notifications").select("*").eq("user_id", user.id).order("created_at", { ascending: false }).limit(5);
+        if (notifData && notifData.length) {
+          setNotifs(notifData.map(n => ({ id: n.id, text: n.title, time: new Date(n.created_at).toLocaleString("ja-JP"), unread: !n.read })));
+        }
+      } catch (e) { console.error("Dashboard load error:", e); }
+    })();
+  }, []);
   return (
     <BuyerShell navigate={navigate} activePage="buyer-dashboard">
       <div className="page-inner" style={{ padding:"28px 32px", maxWidth:1200 }}>
         {}
         <div className="animate-fadeUp" style={{ marginBottom:28 }}>
           <h1 className="font-serif" style={{ fontSize:28, fontWeight:600, color:"var(--navy)", letterSpacing:".02em" }}>
-            おはようございます、山田様 ✦
+            おはようございます、{userName}様 ✦
           </h1>
           <p style={{ color:"var(--muted)", fontSize:13, marginTop:4 }}>
             2026年3月3日（火）｜進行中の取引が3件あります
@@ -698,7 +735,7 @@ function BuyerDashboardPage({ navigate }) {
               >すべて見る →</span>
             </div>
             <div style={{ display:"flex", flexDirection:"column", gap:12 }}>
-              {DUMMY_DEALS.map((d,i) => (
+              {deals.map((d,i) => (
                 <div key={i} className="card-glass card-hover" style={{ padding:"18px 20px" }}>
                   <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start" }}>
                     <div style={{ flex:1 }}>
@@ -761,7 +798,7 @@ function BuyerDashboardPage({ navigate }) {
             <div className="card-glass animate-fadeUp delay-400" style={{ padding:"20px" }}>
               <h3 style={{ fontSize:13, fontWeight:700, color:"var(--navy)", marginBottom:14 }}>最近の通知</h3>
               <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
-                {DUMMY_NOTIFS.slice(0,4).map(n => (
+                {notifs.slice(0,4).map(n => (
                   <div key={n.id} style={{
                     display:"flex", gap:10, padding:"8px 0",
                     borderBottom:"1px solid var(--border)",
@@ -2830,6 +2867,7 @@ function SchedulePage({ navigate, role }) {
   const safe_role = role !== undefined ? role : "buyer";
   const Shell = role==="buyer" ? BuyerShell : SellerShell;
   const activePage = role==="buyer" ? "buyer-schedule" : "seller-schedule";
+  const isMock = !isSupabaseConfigured();
   const TODAY = new Date(2026, 2, 3); // 2026-03-03
   const [currentMonth, setCurrentMonth] = useState(new Date(2026, 2, 1));
   const [selectedDate, setSelectedDate] = useState(null);
@@ -2847,6 +2885,20 @@ function SchedulePage({ navigate, role }) {
     { id:7, date:"2026-03-22", title:"新案件企画提出", type:"カスタム", source:"manual", color:"#10b981" },
     { id:8, date:"2026-03-30", title:"SmartDesk X1レビュー 投稿期限", type:"納品期限", source:"deal", color:"#ef4444" },
   ]);
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (!user) return;
+        const { data } = await supabase.from("events").select("*").eq("user_id", user.id).order("date", { ascending: true });
+        if (data && data.length) {
+          const typeColors = { custom:"#8b5cf6", project:"#3b82f6", meeting:"#3b82f6", deadline:"#ef4444" };
+          setEvents(data.map(e => ({ id: e.id, date: e.date, title: e.title, type: e.type || "カスタム", source: "manual", color: typeColors[e.type] || "#8b5cf6", note: e.note })));
+        }
+      } catch (e) { console.error("Schedule load error:", e); }
+    })();
+  }, []);
   const year = currentMonth.getFullYear();
   const month = currentMonth.getMonth();
   const firstDay = new Date(year, month, 1).getDay();
@@ -2855,15 +2907,29 @@ function SchedulePage({ navigate, role }) {
   const eventsForDate = (dateStr) => events.filter(e => e.date === dateStr);
   const padDate = (y,m,d) => `${y}-${String(m+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
   const selectedEvents = selectedDate ? eventsForDate(selectedDate) : [];
-  function addEvent() {
+  async function addEvent() {
     if (!newEvent.title || !newEvent.date) { showToast("⚠️ タイトルと日付は必須です"); return; }
     const colors = { カスタム:"#8b5cf6", ミーティング:"#3b82f6", 締切:"#ef4444", メモ:"#10b981" };
-    setEvents(es => [...es, { id:Date.now(), ...newEvent, source:"manual", color:colors[newEvent.type]||"#8b5cf6" }]);
+    if (!isMock) {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        const { data, error } = await supabase.from("events").insert({ user_id: user.id, title: newEvent.title, date: newEvent.date, type: "custom", note: newEvent.note }).select().single();
+        if (error) throw error;
+        setEvents(es => [...es, { id: data.id, ...newEvent, source:"manual", color:colors[newEvent.type]||"#8b5cf6" }]);
+      } catch (e) { showToast("❌ 追加に失敗: " + e.message); return; }
+    } else {
+      setEvents(es => [...es, { id:Date.now(), ...newEvent, source:"manual", color:colors[newEvent.type]||"#8b5cf6" }]);
+    }
     setNewEvent({ title:"", date:selectedDate||"", type:"カスタム", note:"" });
     setShowAddModal(false);
     showToast("✅ 予定を追加しました");
   };
-  function deleteEvent(id) { setEvents(es => es.filter(e => e.id !== id)); showToast("🗑️ 削除しました"); };
+  async function deleteEvent(id) {
+    if (!isMock) {
+      try { await supabase.from("events").delete().eq("id", id); } catch (e) { showToast("❌ 削除に失敗"); return; }
+    }
+    setEvents(es => es.filter(e => e.id !== id)); showToast("🗑️ 削除しました");
+  };
   const TYPE_LABELS = ["カスタム","ミーティング","締切","メモ"];
   const TYPE_COLORS = { 納品期限:"#ef4444", 投稿日:"#3b82f6", 募集終了:"#f59e0b", カスタム:"#8b5cf6", ミーティング:"#3b82f6", 締切:"#ef4444", メモ:"#10b981" };
   return (
@@ -3539,13 +3605,26 @@ function DMPage({ navigate, role }) {
       ]},
   ]);
   const activeThread = threads.find(t => t.id === selectedThread);
-  function sendMessage() {
+  async function sendMessage() {
     if (!input.trim()) return;
-    setThreads(ts => ts.map(t => t.id === selectedThread
-      ? { ...t, lastMsg: input, messages: [...t.messages, { from:"me", text:input, time:"今" }] }
-      : t
-    ));
-    setInput("");
+    if (!isSupabaseConfigured()) {
+      setThreads(ts => ts.map(t => t.id === selectedThread
+        ? { ...t, lastMsg: input, messages: [...t.messages, { from:"me", text:input, time:"今" }] }
+        : t
+      ));
+      setInput("");
+      return;
+    }
+    // Real mode: send to Supabase
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      await supabase.from("chat_messages").insert({ room_id: selectedThread, sender_id: user.id, content: input });
+      setThreads(ts => ts.map(t => t.id === selectedThread
+        ? { ...t, lastMsg: input, messages: [...t.messages, { from:"me", text:input, time:"今" }] }
+        : t
+      ));
+      setInput("");
+    } catch (e) { showToast("❌ 送信に失敗しました"); }
   };
   function markRead(id) {
     setThreads(ts => ts.map(t => t.id === id ? { ...t, unread: 0 } : t));
@@ -3929,16 +4008,34 @@ function SellerShell({ children, navigate, activePage, menuOpenState, setMenuOpe
   );
 };
 function SellerDashboardPage({ navigate, refSellers }) {
+  const isMock = !isSupabaseConfigured();
   const safeRefSellers_s = refSellers || [];
   const [selectedTalentId, setSelectedTalentId] = useState("T001");
   const currentTalent = safeRefSellers_s.find(s => s.id === selectedTalentId) || safeRefSellers_s[0] || { displayName:"nanase", payoutBalance:120000, referralBalance:0 };
   const dealBalance = currentTalent.payoutBalance - currentTalent.referralBalance;
-  const kpi = [
+  const [kpi, setKpi] = useState([
     { label:"今月の売上",   value:"¥215,000", icon:"📈", color:"#10b981", sub:"前月比 +12%" },
     { label:"累計売上",     value:"¥4,820,000", icon:"💎", color:"#c9a84c", sub:"47件の取引" },
     { label:"未出金残高",   value:`¥${currentTalent.payoutBalance.toLocaleString()}`, icon:"🏦", color:"#3b82f6", sub:"出金申請可能" },
     { label:"平均評価",     value:"4.9",       icon:"⭐", color:"#f59e0b", sub:"レビュー23件" },
-  ];
+  ]);
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (!user) return;
+        const { data: profile } = await supabase.from("profiles").select("avg_rating, total_deals").eq("id", user.id).single();
+        const { count: activeDeals } = await supabase.from("deals").select("*", { count: "exact", head: true }).eq("seller_id", user.id).in("status", ["in_progress", "delivered", "reviewing"]);
+        setKpi([
+          { label:"今月の売上", value:"¥0", icon:"📈", color:"#10b981", sub:`${activeDeals || 0}件進行中` },
+          { label:"累計取引",   value:`${profile?.total_deals || 0}件`, icon:"💎", color:"#c9a84c", sub:"" },
+          { label:"未出金残高", value:`¥${currentTalent.payoutBalance.toLocaleString()}`, icon:"🏦", color:"#3b82f6", sub:"出金申請可能" },
+          { label:"平均評価",   value: profile?.avg_rating ? profile.avg_rating.toFixed(1) : "—", icon:"⭐", color:"#f59e0b", sub:"" },
+        ]);
+      } catch (e) { console.error("Seller dashboard error:", e); }
+    })();
+  }, []);
   return (
     <SellerShell navigate={navigate} activePage="seller-dashboard">
       <div className="page-inner" style={{ padding:"26px 30px", maxWidth:1200 }}>
@@ -4492,18 +4589,61 @@ function SellerProjectsPage({ navigate }) {
     priceMin:"", priceMax:"", dateFrom:"", vip:"すべて", reward:"すべて", postFreq:""
   });
   const [results, setResults] = useState(SELLER_PROJECTS);
+  const isMock = !isSupabaseConfigured();
   const setF = (k,v) => setFilters(f => ({...f,[k]:v}));
   const toggleArr = (k,v) => setF(k, filters[k].includes(v)?filters[k].filter(x=>x!==v):[...filters[k],v]);
   const togglePlatform = p => toggleArr("platforms", p);
+  // Load open projects from Supabase
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      try {
+        const { data } = await supabase.from("projects").select("*, profiles!buyer_id(display_name, company_name)").in("status", ["open", "selecting"]).order("created_at", { ascending: false });
+        if (data && data.length) {
+          setResults(data.map(p => ({
+            id: p.id, name: p.title, buyer: p.profiles?.company_name || p.profiles?.display_name || "（名義非表示）", showBuyer: true,
+            format: p.format || "オンライン", platforms: p.platforms || [], postDate: p.post_deadline ? new Date(p.post_deadline).toLocaleDateString("ja-JP") : "",
+            rewardType: p.reward_type === "fixed" ? "有償" : "無償", amount: p.budget_max || 0, vipOnly: p.vip_only,
+            desc: p.description || "", prNote: p.pr_notes || "", ngNote: p.ng_notes || "",
+          })));
+        }
+      } catch (e) { console.error("Seller projects load error:", e); }
+    })();
+  }, []);
   function applyFilters() {
-    let r = [...SELLER_PROJECTS];
-    if (filters.platforms.length) r = r.filter(p => filters.platforms.some(plt => p.platforms.includes(plt)));
-    if (filters.priceMin) r = r.filter(p => p.amount >= Number(filters.priceMin));
-    if (filters.priceMax) r = r.filter(p => p.amount <= Number(filters.priceMax));
-    if (filters.vip === "VIP限定のみ") r = r.filter(p => p.vipOnly);
-    if (filters.reward === "有償のみ") r = r.filter(p => p.rewardType==="有償");
-    if (filters.reward === "無償のみ") r = r.filter(p => p.rewardType==="無償");
-    setResults(r);
+    if (isMock) {
+      let r = [...SELLER_PROJECTS];
+      if (filters.platforms.length) r = r.filter(p => filters.platforms.some(plt => p.platforms.includes(plt)));
+      if (filters.priceMin) r = r.filter(p => p.amount >= Number(filters.priceMin));
+      if (filters.priceMax) r = r.filter(p => p.amount <= Number(filters.priceMax));
+      if (filters.vip === "VIP限定のみ") r = r.filter(p => p.vipOnly);
+      if (filters.reward === "有償のみ") r = r.filter(p => p.rewardType==="有償");
+      if (filters.reward === "無償のみ") r = r.filter(p => p.rewardType==="無償");
+      setResults(r);
+      return;
+    }
+    // DB filtering - re-query with filters
+    (async () => {
+      try {
+        let q = supabase.from("projects").select("*, profiles!buyer_id(display_name, company_name)").in("status", ["open", "selecting"]);
+        if (filters.platforms.length) q = q.overlaps("platforms", filters.platforms);
+        if (filters.priceMin) q = q.gte("budget_max", Number(filters.priceMin));
+        if (filters.priceMax) q = q.lte("budget_max", Number(filters.priceMax));
+        if (filters.vip === "VIP限定のみ") q = q.eq("vip_only", true);
+        if (filters.reward === "有償のみ") q = q.eq("reward_type", "fixed");
+        if (filters.reward === "無償のみ") q = q.neq("reward_type", "fixed");
+        q = q.order("created_at", { ascending: false });
+        const { data } = await q;
+        if (data) {
+          setResults(data.map(p => ({
+            id: p.id, name: p.title, buyer: p.profiles?.company_name || p.profiles?.display_name || "（名義非表示）", showBuyer: true,
+            format: p.format || "オンライン", platforms: p.platforms || [], postDate: p.post_deadline ? new Date(p.post_deadline).toLocaleDateString("ja-JP") : "",
+            rewardType: p.reward_type === "fixed" ? "有償" : "無償", amount: p.budget_max || 0, vipOnly: p.vip_only,
+            desc: p.description || "", prNote: p.pr_notes || "", ngNote: p.ng_notes || "",
+          })));
+        }
+      } catch (e) { console.error("Filter error:", e); }
+    })();
   };
   return (
     <SellerShell navigate={navigate} activePage="seller-projects">
@@ -4646,12 +4786,34 @@ function SellerProjectsPage({ navigate }) {
   );
 };
 function SellerProjectDetailPage({ navigate, projectId }) {
-  const proj = SELLER_PROJECTS.find(p => p.id===projectId) || SELLER_PROJECTS[0];
+  const [proj, setProj] = useState(SELLER_PROJECTS.find(p => p.id===projectId) || SELLER_PROJECTS[0]);
   const [applyModal, setApplyModal] = useState(false);
   const [applyNote, setApplyNote] = useState("");
   const [applied, setApplied] = useState(false);
   const [toast, setToast] = useState("");
+  const isMock = !isSupabaseConfigured();
   const showToast = msg => { setToast(msg); setTimeout(() => setToast(""), 2500); };
+  // Load project from Supabase
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      try {
+        const { data } = await supabase.from("projects").select("*, profiles!buyer_id(display_name, company_name)").eq("id", projectId).single();
+        if (data) {
+          setProj({ id: data.id, name: data.title, buyer: data.profiles?.company_name || data.profiles?.display_name || "", showBuyer: true,
+            format: data.format || "オンライン", platforms: data.platforms || [], postDate: data.post_deadline ? new Date(data.post_deadline).toLocaleDateString("ja-JP") : "",
+            rewardType: data.reward_type === "fixed" ? "有償" : "無償", amount: data.budget_max || 0, vipOnly: data.vip_only,
+            desc: data.description || "", prNote: data.pr_notes || "", ngNote: data.ng_notes || "" });
+        }
+        // Check if already applied
+        const { data: { user } } = await supabase.auth.getUser();
+        if (user) {
+          const { data: app } = await supabase.from("applications").select("id").eq("project_id", projectId).eq("seller_id", user.id).single();
+          if (app) setApplied(true);
+        }
+      } catch (e) { /* project not found in DB, use mock */ }
+    })();
+  }, [projectId]);
   return (
     <SellerShell navigate={navigate} activePage="seller-projects">
       {toast && <Toast msg={toast} />}
@@ -4674,7 +4836,14 @@ function SellerProjectDetailPage({ navigate, projectId }) {
             <div style={{ display:"flex", gap:10, justifyContent:"flex-end" }}>
               <button className="btn-ghost" style={{ padding:"10px 20px", borderRadius:7, fontSize:13 }} onClick={() => setApplyModal(false)}>キャンセル</button>
               <button className="btn-gold" style={{ padding:"10px 24px", borderRadius:7, fontSize:13 }}
-                onClick={() => {
+                onClick={async () => {
+                  if (!isMock) {
+                    try {
+                      const { data: { user } } = await supabase.auth.getUser();
+                      const { error } = await supabase.from("applications").insert({ project_id: projectId, seller_id: user.id, note: applyNote });
+                      if (error) throw error;
+                    } catch (e) { showToast("❌ 応募に失敗: " + e.message); return; }
+                  }
                   setApplyModal(false);
                   setApplied(true);
                   showToast("🎉 応募しました！発注者の選定をお待ちください。");
@@ -4810,8 +4979,25 @@ const PAYOUT_HISTORY = [
 ];
 function SellerDealListPage({ navigate }) {
   const [filter, setFilter] = useState("すべて");
+  const [dealsList, setDealsList] = useState(SELLER_DEALS_DATA);
+  const isMock = !isSupabaseConfigured();
   const tabs = ["すべて","進行中","納品待ち","検収中","完了"];
-  const filtered = filter==="すべて" ? SELLER_DEALS_DATA : SELLER_DEALS_DATA.filter(d => d.status===filter);
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (!user) return;
+        const { data } = await supabase.from("deals").select("*, buyer:profiles!buyer_id(display_name, company_name), project:projects(title)").eq("seller_id", user.id).order("created_at", { ascending: false });
+        if (data && data.length) {
+          const statusMap = { pending:"承認待ち", accepted:"承認済み", in_progress:"進行中", delivered:"納品済み", revision:"差戻し", reviewing:"検収中", completed:"完了", cancelled:"キャンセル", disputed:"調停中" };
+          const colorMap = { pending:"#6b7280", in_progress:"#3b82f6", delivered:"#8b5cf6", reviewing:"#f59e0b", completed:"#10b981", cancelled:"#ef4444", disputed:"#dc2626" };
+          setDealsList(data.map(d => ({ id: d.id.slice(0,8).toUpperCase(), campaign: d.project?.title || "取引", buyer: d.buyer?.company_name || d.buyer?.display_name || "", platform: d.platform || "Instagram", status: statusMap[d.status] || d.status, statusColor: colorMap[d.status] || "#6b7280", deadline: d.deadline ? new Date(d.deadline).toLocaleDateString("ja-JP") : "", amount: d.amount, returnCount: d.revision_count || 0 })));
+        }
+      } catch (e) { console.error("Seller deals load error:", e); }
+    })();
+  }, []);
+  const filtered = filter==="すべて" ? dealsList : dealsList.filter(d => d.status===filter);
   return (
     <SellerShell navigate={navigate} activePage="seller-deals">
       <div className="page-inner" style={{ padding:"24px 30px", maxWidth:1000 }}>
@@ -4822,9 +5008,9 @@ function SellerDealListPage({ navigate }) {
         {}
         <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(160px,1fr))", gap:12, marginBottom:20 }}>
           {[
-            { label:"進行中",   value: SELLER_DEALS_DATA.filter(d=>d.status==="進行中").length,   color:"#3b82f6" },
-            { label:"検収中",   value: SELLER_DEALS_DATA.filter(d=>d.status==="検収中").length,   color:"#f59e0b" },
-            { label:"今月完了", value: SELLER_DEALS_DATA.filter(d=>d.status==="完了").length,    color:"#6b7280" },
+            { label:"進行中",   value: dealsList.filter(d=>d.status==="進行中").length,   color:"#3b82f6" },
+            { label:"検収中",   value: dealsList.filter(d=>d.status==="検収中").length,   color:"#f59e0b" },
+            { label:"今月完了", value: dealsList.filter(d=>d.status==="完了").length,    color:"#6b7280" },
             { label:"累計売上", value:"¥460,000",                                                  color:"#10b981" },
           ].map((k,i) => (
             <div key={i} className="card-glass" style={{ padding:"14px 18px" }}>
@@ -4877,7 +5063,9 @@ function SellerDealListPage({ navigate }) {
   );
 };
 function SellerDealDetailPage({ navigate, dealId }) {
-  const deal = SELLER_DEALS_DATA.find(d => d.id===dealId) || SELLER_DEALS_DATA[0];
+  const isMock = !isSupabaseConfigured();
+  const mockDeal = SELLER_DEALS_DATA.find(d => d.id===dealId) || SELLER_DEALS_DATA[0];
+  const [deal, setDeal] = useState(mockDeal);
   const [messages, setMessages] = useState(SELLER_CHAT_DATA);
   const [input, setInput] = useState("");
   const [activeTab, setActiveTab] = useState("chat");
@@ -4887,6 +5075,39 @@ function SellerDealDetailPage({ navigate, dealId }) {
   const [toast, setToast] = useState("");
   const showToast = msg => { setToast(msg); setTimeout(()=>setToast(""),2500); };
   const inf = INFLUENCERS[0];
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      // Load deal
+      const { data: dealData } = await supabase.from("deals").select("*, projects(title, platform, deadline)").eq("id", dealId).single();
+      if (dealData) {
+        const statusMap = { pending:"承諾済み", in_progress:"進行中", delivered:"検収中", completed:"完了", cancelled:"キャンセル" };
+        const colorMap = { pending:"#f59e0b", in_progress:"#3b82f6", delivered:"#7c3aed", completed:"#10b981", cancelled:"#ef4444" };
+        setDeal({
+          ...mockDeal, id: dealData.id, campaign: dealData.projects?.title || mockDeal.campaign,
+          platform: dealData.projects?.platform || mockDeal.platform,
+          amount: dealData.amount || mockDeal.amount, deadline: dealData.projects?.deadline || mockDeal.deadline,
+          status: statusMap[dealData.status] || dealData.status, statusColor: colorMap[dealData.status] || "#6b7280",
+          deliverySubmitted: dealData.status === "delivered" || dealData.status === "completed",
+        });
+        setSubmitted(dealData.status === "delivered" || dealData.status === "completed");
+      }
+      // Load chat messages
+      const { data: room } = await supabase.from("chat_rooms").select("id").eq("deal_id", dealId).single();
+      if (room) {
+        const { data: msgs } = await supabase.from("chat_messages").select("*").eq("room_id", room.id).order("created_at", { ascending: true });
+        if (msgs && msgs.length > 0) {
+          setMessages(msgs.map(m => ({
+            id: m.id, role: m.sender_id === user.id ? "seller" : "buyer", text: m.content,
+            time: new Date(m.created_at).toLocaleString("ja-JP", { year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit" }),
+            masked: m.is_masked,
+          })));
+        }
+      }
+    })();
+  }, [dealId]);
   const STATUS_STEPS = [
     { key:"承諾済み", done:true },
     { key:"進行中",   done:true },
@@ -4894,16 +5115,24 @@ function SellerDealDetailPage({ navigate, dealId }) {
     { key:"検収中",   done:deal.status==="検収中"||deal.status==="完了", active:deal.status==="検収中" },
     { key:"完了",     done:deal.status==="完了" },
   ];
-  function sendMessage() {
+  async function sendMessage() {
     if (!input.trim()) return;
     const hasMaskTarget = input.includes("@") && (input.includes(".com")||input.includes(".jp")||input.includes(".net"));
-    setMessages(prev => [...prev, {
+    const newMsg = {
       id:Date.now(), role:"seller", text:input,
       time:new Date().toLocaleString("ja-JP",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}),
       masked:false,
-    }]);
+    };
+    setMessages(prev => [...prev, newMsg]);
     if (hasMaskTarget) showToast("🛡 外部連絡先が含まれています。Anti-Jump保護により相手には自動マスクされます。");
     setInput("");
+    if (!isMock) {
+      const { data: { user } } = await supabase.auth.getUser();
+      const { data: room } = await supabase.from("chat_rooms").select("id").eq("deal_id", dealId).single();
+      if (room && user) {
+        await supabase.from("chat_messages").insert({ room_id: room.id, sender_id: user.id, content: input, is_masked: hasMaskTarget });
+      }
+    }
   };
   return (
     <SellerShell navigate={navigate} activePage="seller-deals">
@@ -4963,9 +5192,13 @@ function SellerDealDetailPage({ navigate, dealId }) {
               <button className="btn-ghost" style={{ padding:"9px 18px", borderRadius:7, fontSize:12 }}
                 onClick={() => setShowDeliveryModal(false)}>キャンセル</button>
               <button className="btn-gold" style={{ padding:"9px 22px", borderRadius:7, fontSize:13 }}
-                onClick={() => {
+                onClick={async () => {
                   if (!delivery.url) { showToast("⚠️ 投稿URLを入力してください"); return; }
                   if (!delivery.file) { showToast("⚠️ スクリーンショットを添付してください"); return; }
+                  if (!isMock) {
+                    await supabase.from("deliverables").insert({ deal_id: dealId, url: delivery.url, note: delivery.note, status: "submitted" });
+                    await supabase.from("deals").update({ status: "delivered" }).eq("id", dealId);
+                  }
                   setShowDeliveryModal(false);
                   setSubmitted(true);
                   showToast("📦 納品を提出しました！発注者の確認をお待ちください。");
@@ -5166,6 +5399,7 @@ function SellerDealDetailPage({ navigate, dealId }) {
   );
 };
 function SellerReportPage({ navigate, dealId }) {
+  const isMock = !isSupabaseConfigured();
   const deal = SELLER_DEALS_DATA.find(d => d.id===dealId) || SELLER_DEALS_DATA[0];
   const [form, setForm] = useState({ platform:"Instagram", postDate:"", impressions:"", reach:"", engagement:"", followerDiff:"", note:"", file:null });
   const [submitted, setSubmitted] = useState(false);
@@ -5279,7 +5513,18 @@ function SellerReportPage({ navigate, dealId }) {
             onClick={() => { showToast("下書き保存しました（モック）"); }}>後で提出する</span>
           <button className="btn-ghost" style={{ padding:"11px 22px", borderRadius:8, fontSize:13 }} onClick={() => navigate("seller-deal-"+dealId)}>キャンセル</button>
           <button className="btn-gold" style={{ padding:"12px 28px", borderRadius:8, fontSize:14 }}
-            onClick={() => { if(!form.file){showToast("⚠️ インサイト画面のスクリーンショットを添付してください");return;} setSubmitted(true); }}>
+            onClick={async () => {
+              if(!form.file){showToast("⚠️ インサイト画面のスクリーンショットを添付してください");return;}
+              if (!isMock) {
+                await supabase.from("reports").insert({
+                  deal_id: dealId, platform: form.platform, posted_at: form.postDate || null,
+                  impressions: parseInt(form.impressions)||0, reach: parseInt(form.reach)||0,
+                  engagement: parseInt(form.engagement)||0, follower_diff: parseInt(form.followerDiff)||0,
+                  note: form.note, status: "submitted",
+                });
+              }
+              setSubmitted(true);
+            }}>
             📊 レポートを提出する
           </button>
         </div>
@@ -5288,12 +5533,30 @@ function SellerReportPage({ navigate, dealId }) {
   );
 };
 function SellerReviewsPage({ navigate }) {
+  const isMock = !isSupabaseConfigured();
+  const [reviews, setReviews] = useState(SELLER_REVIEWS_DATA);
   const [appealModal, setAppealModal] = useState(null);
   const [appealText, setAppealText] = useState("");
   const [toast, setToast] = useState("");
   const showToast = msg => { setToast(msg); setTimeout(()=>setToast(""),2500); };
-  const avgRating = (SELLER_REVIEWS_DATA.reduce((a,r)=>a+r.rating,0)/SELLER_REVIEWS_DATA.length).toFixed(1);
-  const dist = [5,4,3,2,1].map(star => ({ star, count:SELLER_REVIEWS_DATA.filter(r=>r.rating===star).length }));
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      const { data } = await supabase.from("reviews").select("*").eq("reviewee_id", user.id).order("created_at", { ascending: false });
+      if (data && data.length > 0) {
+        setReviews(data.map(r => ({
+          id: r.id, rating: r.rating, comment: r.comment || "",
+          date: new Date(r.created_at).toLocaleDateString("ja-JP"),
+          campaignType: r.platform || "Instagram PR",
+          canAppeal: true,
+        })));
+      }
+    })();
+  }, []);
+  const avgRating = (reviews.reduce((a,r)=>a+r.rating,0)/reviews.length).toFixed(1);
+  const dist = [5,4,3,2,1].map(star => ({ star, count:reviews.filter(r=>r.rating===star).length }));
   return (
     <SellerShell navigate={navigate} activePage="seller-profile">
       {toast && <Toast msg={toast} />}
@@ -5306,7 +5569,7 @@ function SellerReviewsPage({ navigate }) {
               運営チームに異議内容を送付します。確認後、3〜5営業日以内に回答いたします。
             </p>
             <div style={{ background:"var(--cream)", borderRadius:8, padding:"10px 14px", marginBottom:14, fontSize:12, color:"var(--navy)", fontStyle:"italic" }}>
-              「{((SELLER_REVIEWS_DATA.find(r=>r.id===appealModal)) || {comment:""}).comment}」
+              「{((reviews.find(r=>r.id===appealModal)) || {comment:""}).comment}」
             </div>
             <textarea className="input-field" rows={4}
               placeholder="異議の理由・事実関係を具体的に記載してください"
@@ -5314,7 +5577,14 @@ function SellerReviewsPage({ navigate }) {
             <div style={{ display:"flex", gap:9, justifyContent:"flex-end" }}>
               <button className="btn-ghost" style={{ padding:"8px 18px", borderRadius:7, fontSize:12 }} onClick={()=>setAppealModal(null)}>キャンセル</button>
               <button className="btn-navy" style={{ padding:"8px 18px", borderRadius:7, fontSize:12 }}
-                onClick={()=>{if(!appealText.trim()){showToast("⚠️ 異議内容を記入してください");return;} setAppealModal(null);setAppealText("");showToast("📩 運営チームへ異議申し立てを送付しました。"); }}>
+                onClick={async ()=>{
+                  if(!appealText.trim()){showToast("⚠️ 異議内容を記入してください");return;}
+                  if (!isMock) {
+                    const { data: { user } } = await supabase.auth.getUser();
+                    if (user) await supabase.from("notifications").insert({ user_id: user.id, type: "review_appeal", title: "レビュー異議申し立て", body: appealText, read: false });
+                  }
+                  setAppealModal(null);setAppealText("");showToast("📩 運営チームへ異議申し立てを送付しました。");
+                }}>
                 運営へ送付する
               </button>
             </div>
@@ -5328,12 +5598,12 @@ function SellerReviewsPage({ navigate }) {
           <div style={{ textAlign:"center", minWidth:100 }}>
             <div className="num-display" style={{ fontSize:56, fontWeight:700, color:"var(--navy)", lineHeight:1 }}>{avgRating}</div>
             <StarRating value={Number(avgRating)} size={18} />
-            <div style={{ fontSize:11, color:"var(--muted)", marginTop:4 }}>{SELLER_REVIEWS_DATA.length}件のレビュー</div>
+            <div style={{ fontSize:11, color:"var(--muted)", marginTop:4 }}>{reviews.length}件のレビュー</div>
           </div>
           <div style={{ width:1, height:80, background:"var(--border)", flexShrink:0 }} />
           <div style={{ flex:1, minWidth:180 }}>
             {dist.map(({star,count}) => {
-              const pct = SELLER_REVIEWS_DATA.length ? (count/SELLER_REVIEWS_DATA.length)*100 : 0;
+              const pct = reviews.length ? (count/reviews.length)*100 : 0;
               return (
                 <div key={star} style={{ display:"flex", alignItems:"center", gap:8, marginBottom:4 }}>
                   <span style={{ fontSize:11, color:"var(--muted)", width:12 }}>{star}</span>
@@ -5350,14 +5620,14 @@ function SellerReviewsPage({ navigate }) {
             <div style={{ fontSize:11, color:"var(--muted)", marginBottom:8 }}>取引別内訳</div>
             {["Instagram PR","TikTok 動画","YouTube 動画"].map(t => (
               <div key={t} style={{ fontSize:11, color:"var(--muted)", lineHeight:1.8 }}>
-                {t}：{SELLER_REVIEWS_DATA.filter(r=>r.campaignType.includes(t.split(" ")[0])).length}件
+                {t}：{reviews.filter(r=>r.campaignType.includes(t.split(" ")[0])).length}件
               </div>
             ))}
           </div>
         </div>
         {}
         <div style={{ display:"flex", flexDirection:"column", gap:12 }}>
-          {SELLER_REVIEWS_DATA.map(rev => (
+          {reviews.map(rev => (
             <div key={rev.id} className="card-glass" style={{ padding:"18px 22px" }}>
               <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", marginBottom:10 }}>
                 <div style={{ display:"flex", gap:10, alignItems:"center" }}>
@@ -5392,12 +5662,44 @@ function SellerReviewsPage({ navigate }) {
   );
 };
 function SellerPayoutPage({ navigate }) {
+  const isMock = !isSupabaseConfigured();
   const [kycDone, setKycDone] = useState(false);
   const [stripeDone, setStripeDone] = useState(false);
   const [showPayoutModal, setShowPayoutModal] = useState(false);
   const [toast, setToast] = useState("");
   const showToast = msg => { setToast(msg); setTimeout(()=>setToast(""),2500); };
-  const BALANCE = 120000;
+  const [balance, setBalance] = useState(120000);
+  const [payoutHistory, setPayoutHistory] = useState(PAYOUT_HISTORY);
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      // Load profile for KYC/Stripe status
+      const { data: profile } = await supabase.from("profiles").select("kyc_status, stripe_connected").eq("id", user.id).single();
+      if (profile) {
+        setKycDone(profile.kyc_status === "approved");
+        setStripeDone(profile.stripe_connected === true);
+      }
+      // Load payout history
+      const { data: payouts } = await supabase.from("payouts").select("*").eq("seller_id", user.id).order("created_at", { ascending: false });
+      if (payouts && payouts.length > 0) {
+        setPayoutHistory(payouts.map(p => ({
+          id: p.id, date: new Date(p.created_at).toLocaleDateString("ja-JP"),
+          amount: p.amount, bankLast4: p.bank_last4 || "4829",
+          status: p.status === "completed" ? "振込完了" : p.status === "pending" ? "処理中" : p.status,
+          statusColor: p.status === "completed" ? "#10b981" : "#f59e0b",
+        })));
+      }
+      // Calculate balance from completed deals
+      const { data: deals } = await supabase.from("deals").select("amount").eq("seller_id", user.id).eq("status", "completed");
+      if (deals) {
+        const totalEarned = deals.reduce((sum, d) => sum + (d.amount || 0), 0);
+        const totalPaid = (payouts || []).filter(p => p.status === "completed").reduce((sum, p) => sum + (p.amount || 0), 0);
+        setBalance(totalEarned - totalPaid);
+      }
+    })();
+  }, []);
   return (
     <SellerShell navigate={navigate} activePage="seller-payout">
       {toast && <Toast msg={toast} />}
@@ -5411,13 +5713,13 @@ function SellerPayoutPage({ navigate }) {
             </p>
             <div style={{ background:"var(--cream)", borderRadius:10, padding:"16px", marginBottom:16, textAlign:"center" }}>
               <div style={{ fontSize:10, color:"var(--muted)", marginBottom:4 }}>出金可能残高</div>
-              <div className="num-display" style={{ fontSize:34, fontWeight:700, color:"var(--navy)" }}>¥{BALANCE.toLocaleString()}</div>
+              <div className="num-display" style={{ fontSize:34, fontWeight:700, color:"var(--navy)" }}>¥{balance.toLocaleString()}</div>
             </div>
             <div style={{ marginBottom:14 }}>
               <label className="form-label">出金額（円）</label>
               <div style={{ position:"relative" }}>
                 <span style={{ position:"absolute", left:12, top:"50%", transform:"translateY(-50%)", fontWeight:700, color:"var(--navy)" }}>¥</span>
-                <input className="input-field" type="number" defaultValue={BALANCE} style={{ paddingLeft:26 }} />
+                <input className="input-field" type="number" defaultValue={balance} style={{ paddingLeft:26 }} />
               </div>
             </div>
             <div style={{ background:"rgba(13,27,75,.04)", borderRadius:8, padding:"10px 14px", marginBottom:16, fontSize:11, color:"var(--muted)", lineHeight:1.7 }}>
@@ -5427,7 +5729,13 @@ function SellerPayoutPage({ navigate }) {
             <div style={{ display:"flex", gap:9, justifyContent:"flex-end" }}>
               <button className="btn-ghost" style={{ padding:"9px 18px", borderRadius:7, fontSize:12 }} onClick={()=>setShowPayoutModal(false)}>キャンセル</button>
               <button className="btn-gold" style={{ padding:"9px 22px", borderRadius:7, fontSize:13 }}
-                onClick={()=>{setShowPayoutModal(false);showToast("💰 出金申請を受け付けました。3〜5営業日以内に振り込まれます。");}}>
+                onClick={async ()=>{
+                  if (!isMock) {
+                    const { data: { user } } = await supabase.auth.getUser();
+                    if (user) await supabase.from("payouts").insert({ seller_id: user.id, amount: balance, status: "pending" });
+                  }
+                  setShowPayoutModal(false);showToast("💰 出金申請を受け付けました。3〜5営業日以内に振り込まれます。");
+                }}>
                 出金申請する
               </button>
             </div>
@@ -5470,7 +5778,7 @@ function SellerPayoutPage({ navigate }) {
           <h3 style={{ fontSize:14, fontWeight:700, color:"var(--navy)", marginBottom:16 }}>残高・出金申請</h3>
           <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr 1fr", gap:12, marginBottom:18 }}>
             {[
-              { label:"未出金残高", value:`¥${BALANCE.toLocaleString()}`, color:"var(--navy)", sub:"出金申請可能" },
+              { label:"未出金残高", value:`¥${balance.toLocaleString()}`, color:"var(--navy)", sub:"出金申請可能" },
               { label:"今月の確定報酬", value:"¥215,000", color:"#10b981", sub:"2件が完了" },
               { label:"累計出金額", value:"¥1,040,000", color:"var(--muted)", sub:"4回の出金" },
             ].map((k,i) => (
@@ -5504,8 +5812,8 @@ function SellerPayoutPage({ navigate }) {
                 </tr>
               </thead>
               <tbody>
-                {PAYOUT_HISTORY.map((p,i) => (
-                  <tr key={p.id} style={{ borderBottom:i<PAYOUT_HISTORY.length-1?"1px solid var(--border)":"none", background:"#fff" }}>
+                {payoutHistory.map((p,i) => (
+                  <tr key={p.id} style={{ borderBottom:i<payoutHistory.length-1?"1px solid var(--border)":"none", background:"#fff" }}>
                     <td style={{ padding:"12px 14px", color:"var(--text)" }}>{p.date}</td>
                     <td style={{ padding:"12px 14px" }}>
                       <span className="num-display" style={{ fontSize:15, fontWeight:700, color:"var(--navy)" }}>¥{p.amount.toLocaleString()}</span>
@@ -5527,11 +5835,35 @@ function SellerPayoutPage({ navigate }) {
   );
 };
 function SellerReportsListPage({ navigate }) {
-  const REPORTS = [
+  const isMock = !isSupabaseConfigured();
+  const MOCK_REPORTS = [
     { id:"RPT001", deal:"SD001", campaign:"春季スキンケアキャンペーン", platform:"Instagram", postedAt:"2026-03-05", imp:48200, reach:31600, likes:1840, comments:127, saves:392, clicks:0, status:"提出済", statusColor:"#10b981" },
     { id:"RPT002", deal:"SD002", campaign:"新商品コスメブラシPR", platform:"TikTok", postedAt:"2026-03-12", imp:112000, reach:89000, likes:5600, comments:340, saves:0, clicks:0, status:"未提出", statusColor:"#f59e0b" },
     { id:"RPT003", deal:"SD003", campaign:"プロテインMAXGAIN PR", platform:"YouTube", postedAt:"2026-02-20", imp:0, reach:0, likes:2100, comments:88, saves:0, clicks:1240, status:"提出済", statusColor:"#10b981" },
   ];
+  const [REPORTS, setReports] = useState(MOCK_REPORTS);
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      // Load deals with their reports
+      const { data: deals } = await supabase.from("deals").select("id, amount, status, projects(title, platform, deadline)").eq("seller_id", user.id);
+      if (!deals) return;
+      const { data: reports } = await supabase.from("reports").select("*").in("deal_id", deals.map(d => d.id));
+      const reportMap = {};
+      (reports || []).forEach(r => { reportMap[r.deal_id] = r; });
+      setReports(deals.map(d => {
+        const r = reportMap[d.id];
+        return {
+          id: r ? r.id : "no-report-"+d.id, deal: d.id, campaign: d.projects?.title || "",
+          platform: d.projects?.platform || "", postedAt: r ? new Date(r.posted_at || r.created_at).toLocaleDateString("ja-JP") : "",
+          imp: r?.impressions || 0, reach: r?.reach || 0, likes: r?.engagement || 0, comments: 0, saves: 0, clicks: 0,
+          status: r ? "提出済" : "未提出", statusColor: r ? "#10b981" : "#f59e0b",
+        };
+      }));
+    })();
+  }, []);
   return (
     <SellerShell navigate={navigate} activePage="seller-reports">
       <div data-page className="page-inner" style={{ padding:"24px 28px", maxWidth:1000 }}>
