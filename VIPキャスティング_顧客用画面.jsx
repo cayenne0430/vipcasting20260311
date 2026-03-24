@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { supabase, isSupabaseConfigured } from "./src/lib/supabase";
 import { useAuth } from "./src/contexts/AuthContext";
+import { uploadDeliverable, uploadReportScreenshot, uploadAvatar, uploadKycDocument, selectFile } from "./src/lib/storage";
 function GlobalStyle() {
   return (
   <style>{`
@@ -5105,6 +5106,21 @@ function SellerDealDetailPage({ navigate, dealId }) {
             masked: m.is_masked,
           })));
         }
+        // Subscribe to new messages in real-time
+        const channel = supabase.channel(`chat:${room.id}`)
+          .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages', filter: `room_id=eq.${room.id}` },
+            (payload) => {
+              const m = payload.new;
+              if (m.sender_id !== user.id) {
+                setMessages(prev => [...prev, {
+                  id: m.id, role: "buyer", text: m.content,
+                  time: new Date(m.created_at).toLocaleString("ja-JP", { year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit" }),
+                  masked: m.is_masked,
+                }]);
+              }
+            })
+          .subscribe();
+        return () => { supabase.removeChannel(channel); };
       }
     })();
   }, [dealId]);
@@ -5163,7 +5179,14 @@ function SellerDealDetailPage({ navigate, dealId }) {
                   background: delivery.file ? "rgba(16,185,129,.04)" : "var(--cream)",
                   borderColor: delivery.file ? "#10b981" : "var(--border)",
                 }}
-                onClick={() => setDelivery(d => ({...d, file:"mock_screenshot.jpg"}))}
+                onClick={async () => {
+                  if (!isMock) {
+                    const file = await selectFile('image/png,image/jpeg');
+                    if (file) setDelivery(d => ({...d, file: file.name, fileObj: file}));
+                  } else {
+                    setDelivery(d => ({...d, file:"mock_screenshot.jpg"}));
+                  }
+                }}
               >
                 {delivery.file ? (
                   <div>
@@ -5196,7 +5219,12 @@ function SellerDealDetailPage({ navigate, dealId }) {
                   if (!delivery.url) { showToast("⚠️ 投稿URLを入力してください"); return; }
                   if (!delivery.file) { showToast("⚠️ スクリーンショットを添付してください"); return; }
                   if (!isMock) {
-                    await supabase.from("deliverables").insert({ deal_id: dealId, url: delivery.url, note: delivery.note, status: "submitted" });
+                    let screenshotUrl = null;
+                    if (delivery.fileObj) {
+                      const { url } = await uploadDeliverable(dealId, delivery.fileObj);
+                      screenshotUrl = url;
+                    }
+                    await supabase.from("deliverables").insert({ deal_id: dealId, url: delivery.url, screenshot_url: screenshotUrl, note: delivery.note, status: "submitted" });
                     await supabase.from("deals").update({ status: "delivered" }).eq("id", dealId);
                   }
                   setShowDeliveryModal(false);
@@ -5482,7 +5510,14 @@ function SellerReportPage({ navigate, dealId }) {
               background:form.file?"rgba(16,185,129,.03)":"var(--cream)",
               borderColor:form.file?"#10b981":"var(--border)",
             }}
-            onClick={() => set("file","insight_screenshot.jpg")}
+            onClick={async () => {
+              if (!isMock) {
+                const file = await selectFile('image/png,image/jpeg');
+                if (file) { set("file", file.name); set("fileObj", file); }
+              } else {
+                set("file","insight_screenshot.jpg");
+              }
+            }}
             onDragOver={e => {e.preventDefault(); e.currentTarget.style.borderColor="#c9a84c"; e.currentTarget.style.background="rgba(201,168,76,.05)";}}
             onDragLeave={e => {e.currentTarget.style.borderColor=form.file?"#10b981":"var(--border)"; e.currentTarget.style.background=form.file?"rgba(16,185,129,.03)":"var(--cream)";}}
           >
@@ -5516,11 +5551,16 @@ function SellerReportPage({ navigate, dealId }) {
             onClick={async () => {
               if(!form.file){showToast("⚠️ インサイト画面のスクリーンショットを添付してください");return;}
               if (!isMock) {
+                let screenshotUrl = null;
+                if (form.fileObj) {
+                  const { url } = await uploadReportScreenshot(dealId, form.fileObj);
+                  screenshotUrl = url;
+                }
                 await supabase.from("reports").insert({
                   deal_id: dealId, platform: form.platform, posted_at: form.postDate || null,
                   impressions: parseInt(form.impressions)||0, reach: parseInt(form.reach)||0,
                   engagement: parseInt(form.engagement)||0, follower_diff: parseInt(form.followerDiff)||0,
-                  note: form.note, status: "submitted",
+                  note: form.note, status: "submitted", screenshot_url: screenshotUrl,
                 });
               }
               setSubmitted(true);
@@ -5765,7 +5805,21 @@ function SellerPayoutPage({ navigate }) {
                 </div>
                 {!item.done && (
                   <button className="btn-navy" style={{ padding:"7px 14px", borderRadius:7, fontSize:11, flexShrink:0 }}
-                    onClick={() => { if(i===1)setKycDone(true); if(i===2)setStripeDone(true); showToast(i===1?"✅ 本人確認書類を提出しました":"✅ Stripe Connectと連携しました"); }}>
+                    onClick={async () => {
+                      if (i===1) {
+                        if (!isMock) {
+                          const file = await selectFile('image/png,image/jpeg,application/pdf');
+                          if (!file) return;
+                          const { data: { user } } = await supabase.auth.getUser();
+                          if (user) {
+                            await uploadKycDocument(user.id, file);
+                            await supabase.from("profiles").update({ kyc_status: "pending" }).eq("id", user.id);
+                          }
+                        }
+                        setKycDone(true); showToast("✅ 本人確認書類を提出しました");
+                      }
+                      if (i===2) { setStripeDone(true); showToast("✅ Stripe Connectと連携しました"); }
+                    }}>
                     {i===1 ? "書類をアップロード" : "Stripeで連携する"}
                   </button>
                 )}
