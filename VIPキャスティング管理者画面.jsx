@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { supabase, isSupabaseConfigured } from "./src/lib/supabase";
 
 function GlobalStyle() {
   return (
@@ -682,6 +683,25 @@ function AdminShell({ children, navigate, activePage, role, setRole }) {
 // ═══════════════════════════════════════════════════════════
 function AdminLoginPage({ navigate, setRole: setGlobalRole }) {
   const [email,setEmail]=useState(""); const [pass,setPass]=useState(""); const [role,setRole]=useState("Admin");
+  const [error,setError]=useState(""); const [loading,setLoading]=useState(false);
+  const isMock = !isSupabaseConfigured();
+  var handleLogin = async function() {
+    setError("");
+    if (!email || !pass) { setError("メールアドレスとパスワードを入力してください"); return; }
+    if (isMock) { if(setGlobalRole) setGlobalRole(role); navigate("admin-dashboard"); return; }
+    setLoading(true);
+    try {
+      var result = await supabase.auth.signInWithPassword({ email: email, password: pass });
+      if (result.error) throw result.error;
+      // Verify admin role from profile
+      var profileResult = await supabase.from("profiles").select("role").eq("id", result.data.user.id).single();
+      if (profileResult.data && profileResult.data.role !== "admin") { throw new Error("管理者権限がありません"); }
+      if(setGlobalRole) setGlobalRole(role);
+      navigate("admin-dashboard");
+    } catch (e) {
+      setError(e.message === "Invalid login credentials" ? "メールアドレスまたはパスワードが正しくありません" : e.message);
+    } finally { setLoading(false); }
+  };
   return (
     <div style={{ minHeight:"100vh", background:"linear-gradient(135deg,#060b1e,#1a0535)", display:"flex", alignItems:"center", justifyContent:"center" }}>
       <div className="card-glass animate-fadeUp" style={{ padding:"44px 48px", maxWidth:420, width:"100%", background:"rgba(255,255,255,.04)", border:"1px solid rgba(124,58,237,.25)" }}>
@@ -694,24 +714,25 @@ function AdminLoginPage({ navigate, setRole: setGlobalRole }) {
         <div style={{ display:"flex", flexDirection:"column", gap:14 }}>
           <div>
             <label className="form-label" style={{ color:"rgba(255,255,255,.5)" }}>メールアドレス</label>
-            <input className="input-field" type="email" placeholder="admin@vipcasting.jp" value={email} onChange={function(e) { return setEmail(e.target.value); }} style={{ background:"rgba(255,255,255,.06)", border:"1.5px solid rgba(124,58,237,.3)", color:"#fff" }} />
+            <input className="input-field" type="email" placeholder="admin@vipcasting.jp" value={email} onChange={function(e) { return setEmail(e.target.value); }} onKeyDown={function(e) { if(e.key==="Enter") handleLogin(); }} style={{ background:"rgba(255,255,255,.06)", border:"1.5px solid rgba(124,58,237,.3)", color:"#fff" }} />
           </div>
           <div>
             <label className="form-label" style={{ color:"rgba(255,255,255,.5)" }}>パスワード</label>
-            <input className="input-field" type="password" placeholder="••••••••" value={pass} onChange={function(e) { return setPass(e.target.value); }} style={{ background:"rgba(255,255,255,.06)", border:"1.5px solid rgba(124,58,237,.3)", color:"#fff" }} />
+            <input className="input-field" type="password" placeholder="••••••••" value={pass} onChange={function(e) { return setPass(e.target.value); }} onKeyDown={function(e) { if(e.key==="Enter") handleLogin(); }} style={{ background:"rgba(255,255,255,.06)", border:"1.5px solid rgba(124,58,237,.3)", color:"#fff" }} />
           </div>
           <div>
-            <label className="form-label" style={{ color:"rgba(255,255,255,.5)" }}>権限（モック用）</label>
+            <label className="form-label" style={{ color:"rgba(255,255,255,.5)" }}>権限{isMock ? "（モック用）" : ""}</label>
             <select className="input-field" value={role} onChange={function(e) { return setRole(e.target.value); }} style={{ background:"rgba(255,255,255,.06)", border:"1.5px solid rgba(124,58,237,.3)", color:"#fff" }}>
               {ADMIN_ROLES.map(function(r) { return <option key={r} value={r}>{r}</option>; })}
             </select>
           </div>
-          <button className="btn-gold" style={{ padding:"13px", borderRadius:8, fontSize:14, marginTop:6 }}
-            onClick={function() { if(setGlobalRole) setGlobalRole(role); return navigate("admin-dashboard"); }}>管理画面へログイン →</button>
+          {error && <div style={{ background:"rgba(239,68,68,.15)", border:"1px solid rgba(239,68,68,.3)", borderRadius:8, padding:"8px 12px", color:"#fca5a5", fontSize:12 }}>{error}</div>}
+          <button className="btn-gold" style={{ padding:"13px", borderRadius:8, fontSize:14, marginTop:6, opacity:loading?.6:1 }}
+            onClick={handleLogin} disabled={loading}>{loading ? "ログイン中..." : "管理画面へログイン →"}</button>
         </div>
-        <div style={{ marginTop:18, background:"rgba(124,58,237,.1)", border:"1px solid rgba(124,58,237,.2)", borderRadius:8, padding:"8px 12px", fontSize:11, color:"rgba(255,255,255,.4)", textAlign:"center" }}>
-          ⚠️ モックです。任意の入力でログインできます
-        </div>
+        {isMock && <div style={{ marginTop:18, background:"rgba(124,58,237,.1)", border:"1px solid rgba(124,58,237,.2)", borderRadius:8, padding:"8px 12px", fontSize:11, color:"rgba(255,255,255,.4)", textAlign:"center" }}>
+          ⚠️ モックモード：Supabase未接続のため任意の入力でログインできます
+        </div>}
       </div>
     </div>
   );
@@ -835,7 +856,27 @@ function AdminUsersPage({ navigate, role, setRole, refSellers, setRefSellers, re
   const [scoreInput, setScoreInput] = useState("");
   const [users, setUsers] = useState(ADMIN_USERS);
   const [toast, setToast] = useState("");
+  const isMock = !isSupabaseConfigured();
   function showToast(msg) { setToast(msg); setTimeout(function() { return setToast(""); },2500); };
+  // Load users from Supabase
+  React.useEffect(function() {
+    if (isMock) return;
+    (async function() {
+      try {
+        const { data, error } = await supabase.from("profiles").select("*").order("created_at", { ascending: false });
+        if (error) throw error;
+        if (data && data.length) {
+          setUsers(data.map(function(u) {
+            return { id: u.id, name: u.display_name, email: u.email, type: u.role === "buyer" || u.role === "both" ? "発注者" : "受注者",
+              joinDate: new Date(u.created_at).toLocaleDateString("ja-JP"), status: u.status === "active" ? "アクティブ" : "一時停止",
+              kyc: u.kyc_status === "verified" ? "済" : "未", phone: u.phone || "", bank: "", reports: 0,
+              fee: 0.20, adminScore: u.admin_score, visibility: u.visibility || "public",
+              goodBadge: u.good_badge, vipBadge: u.vip_badge, hiddenVipBadge: u.hidden_vip_badge };
+          }));
+        }
+      } catch (e) { console.error("Admin users load error:", e); }
+    })();
+  }, []);
   // REF-001 紹介者設定モーダル state
   const [referrerModal, setReferrerModal] = useState(null); // { userId, talentId }
   const [referrerInput, setReferrerInput] = useState("");
@@ -872,24 +913,36 @@ function AdminUsersPage({ navigate, role, setRole, refSellers, setRefSellers, re
     return true;
   });
 
-  function toggleStatus(id) {
-    setUsers(function(prev) { return prev.map(function(u) { return u.id===id ? {...u, status:u.status==="一時停止"?"アクティブ":"一時停止"} : u; }); });
+  async function toggleStatus(id) {
     const u = users.find(function(u) { return u.id===id; });
     const nextStatus = u.status==="一時停止" ? "アクティブ" : "一時停止";
+    if (!isMock) {
+      try {
+        await supabase.from("profiles").update({ status: nextStatus === "アクティブ" ? "active" : "suspended" }).eq("id", id);
+        await supabase.from("audit_logs").insert({ actor_role: role, operation_type: nextStatus==="一時停止"?"user_suspend":"user_reactivate", target_type:"user", target_id:id, detail:{ status: nextStatus } });
+      } catch(e) { showToast("❌ 更新に失敗しました"); return; }
+    }
+    setUsers(function(prev) { return prev.map(function(u) { return u.id===id ? {...u, status:nextStatus} : u; }); });
     addAuditLog({ type:nextStatus==="一時停止"?"ユーザー停止":"ユーザー再開", target:`${u.name} (${u.id})`, detail:`ステータスを「${nextStatus}」に変更` });
     showToast(u.status==="一時停止" ? `✅ ${u.name} を再開しました` : `🚫 ${u.name} を一時停止しました`);
   };
-  function saveFee(id) {
+  async function saveFee(id) {
     const u = users.find(function(u) { return u.id===id; });
     const oldFee = u ? u.fee : "?";
+    if (!isMock) {
+      try { await supabase.from("profiles").update({ fee: Number(feeInput) }).eq("id", id); } catch(e) { showToast("❌ 更新に失敗"); return; }
+    }
     setUsers(function(prev) { return prev.map(function(u) { return u.id===id ? {...u, fee:Number(feeInput)} : u; }); });
     setEditFee(null);
     addAuditLog({ type:"手数料変更", target:`${u ? u.name : "?"} (${id})`, detail:`手数料率を ${oldFee}% → ${feeInput}% に変更` });
     showToast(`💰 手数料を ${feeInput}% に変更しました`);
   };
-  function saveScore(id) {
+  async function saveScore(id) {
     const u = users.find(function(u) { return u.id===id; });
     const oldScore = u ? u.adminScore : "?";
+    if (!isMock) {
+      try { await supabase.from("profiles").update({ admin_score: Number(scoreInput) }).eq("id", id); } catch(e) { showToast("❌ 更新に失敗"); return; }
+    }
     setUsers(function(prev) { return prev.map(function(u) { return u.id===id ? {...u, adminScore:Number(scoreInput)} : u; }); });
     setEditScore(null);
     addAuditLog({ type:"運営評価変更", target:`${u ? u.name : "?"} (${id})`, detail:`運営評価を ${oldScore} → ${scoreInput} に変更` });

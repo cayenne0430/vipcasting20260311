@@ -1,4 +1,6 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
+import { supabase, isSupabaseConfigured } from "./src/lib/supabase";
+import { useAuth } from "./src/contexts/AuthContext";
 function GlobalStyle() {
   return (
   <style>{`
@@ -838,23 +840,72 @@ function CastSearchPage({ navigate }) {
   const setF = (k,v) => setFilters(f=>({...f,[k]:v}));
   const toggleArr = (k,v) => setF(k, filters[k].includes(v) ? filters[k].filter(x=>x!==v) : [...filters[k],v]);
   const [results, setResults] = useState(INFLUENCERS);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const isMock = !isSupabaseConfigured();
   function applyFilters() {
-    let r = [...INFLUENCERS];
-    if (filters.gender) r = r.filter(inf => inf.gender === filters.gender);
-    if (filters.locations.length) r = r.filter(inf => filters.locations.includes(inf.location));
-    if (filters.genres.length) r = r.filter(inf => filters.genres.some(g => inf.genres.includes(g)));
-    if (filters.mediaPlatforms.length) r = r.filter(inf => filters.mediaPlatforms.some(p => Object.keys(inf.followers).includes(p)));
-    if (filters.followMin || filters.followMax) {
-      r = r.filter(inf => {
-        let val = filters.followPlatform === "合計" ? Object.values(inf.followers).reduce((a,b)=>a+b,0) : (inf.followers[filters.followPlatform]||0);
-        if (filters.followMin && val < Number(filters.followMin)) return false;
-        if (filters.followMax && val > Number(filters.followMax)) return false;
-        return true;
-      });
+    if (isMock) {
+      // Mock mode: filter local data
+      let r = [...INFLUENCERS];
+      if (filters.gender) r = r.filter(inf => inf.gender === filters.gender);
+      if (filters.locations.length) r = r.filter(inf => filters.locations.includes(inf.location));
+      if (filters.genres.length) r = r.filter(inf => filters.genres.some(g => inf.genres.includes(g)));
+      if (filters.mediaPlatforms.length) r = r.filter(inf => filters.mediaPlatforms.some(p => Object.keys(inf.followers).includes(p)));
+      if (filters.followMin || filters.followMax) {
+        r = r.filter(inf => {
+          let val = filters.followPlatform === "合計" ? Object.values(inf.followers).reduce((a,b)=>a+b,0) : (inf.followers[filters.followPlatform]||0);
+          if (filters.followMin && val < Number(filters.followMin)) return false;
+          if (filters.followMax && val > Number(filters.followMax)) return false;
+          return true;
+        });
+      }
+      if (filters.engMin) r = r.filter(inf => inf.engagement >= Number(filters.engMin));
+      if (filters.engMax) r = r.filter(inf => inf.engagement <= Number(filters.engMax));
+      setResults(r);
+      return;
     }
-    if (filters.engMin) r = r.filter(inf => inf.engagement >= Number(filters.engMin));
-    if (filters.engMax) r = r.filter(inf => inf.engagement <= Number(filters.engMax));
-    setResults(r);
+    // Real mode: query Supabase
+    setSearchLoading(true);
+    (async () => {
+      try {
+        let q = supabase.from("profiles").select("*, products(*), ranking_scores(base_score, manual_score)")
+          .in("role", ["seller", "both"]).eq("status", "active").eq("visibility", "public");
+        const genderMap = {"男性":"male","女性":"female","その他":"other"};
+        if (filters.gender && genderMap[filters.gender]) q = q.eq("gender", genderMap[filters.gender]);
+        if (filters.locations.length) q = q.in("location", filters.locations);
+        if (filters.genres.length) q = q.overlaps("genres", filters.genres);
+        if (filters.ageMin) q = q.gte("age", parseInt(filters.ageMin));
+        if (filters.ageMax) q = q.lte("age", parseInt(filters.ageMax));
+        q = q.order("created_at", { ascending: false }).limit(50);
+        const { data, error } = await q;
+        if (error) throw error;
+        // Transform DB profiles to match existing UI format
+        const mapped = (data || []).map(p => {
+          const plats = p.platforms || [];
+          const followers = {};
+          let totalFollowers = 0;
+          let totalEng = 0;
+          let engCount = 0;
+          plats.forEach(pl => {
+            followers[pl.platform === "instagram" ? "Instagram" : pl.platform === "tiktok" ? "TikTok" : pl.platform === "youtube" ? "YouTube" : "X"] = pl.followers || 0;
+            totalFollowers += pl.followers || 0;
+            if (pl.engagement) { totalEng += pl.engagement; engCount++; }
+          });
+          return {
+            id: p.id, name: p.display_name, handle: p.handle || "", avatar: p.avatar_url || "",
+            bio: p.bio || "", platforms: plats.map(pl => pl.platform), followers,
+            engagement: engCount ? totalEng / engCount : 0,
+            gender: p.gender === "male" ? "男性" : p.gender === "female" ? "女性" : "その他",
+            age: p.age || 0, location: p.location || "", genres: p.genres || [],
+            verified: p.verified_badge, deals: p.total_deals, rating: p.avg_rating || 0,
+            price: (p.products || [])[0]?.price || 0,
+            products: (p.products || []).map(pr => ({ id: pr.id, name: pr.name, platform: pr.platform, type: pr.type, price: pr.price, desc: pr.description, delivery: pr.delivery_days })),
+            reviews: [],
+          };
+        });
+        setResults(mapped);
+      } catch (e) { console.error("Search error:", e); }
+      finally { setSearchLoading(false); }
+    })();
   };
   const allSlots = INFLUENCERS.flatMap(inf => inf.products.map(p => ({ ...p, influencer: inf })));
   const filteredSlots = allSlots.filter(s => {
@@ -1532,24 +1583,40 @@ function AuthLayout({ children, title, subtitle, type, navigate }) {
 }
 function BuyerLoginPage({ navigate }) {
   const [email,setEmail]=useState(""); const [pass,setPass]=useState("");
+  const [error,setError]=useState(""); const [loading,setLoading]=useState(false);
+  const isMock = !isSupabaseConfigured();
+  const handleLogin = async () => {
+    setError("");
+    if (!email || !pass) { setError("メールアドレスとパスワードを入力してください"); return; }
+    if (isMock) { navigate("buyer-dashboard"); return; }
+    setLoading(true);
+    try {
+      const { error: authError } = await supabase.auth.signInWithPassword({ email, password: pass });
+      if (authError) throw authError;
+      navigate("buyer-dashboard");
+    } catch (e) {
+      setError(e.message === "Invalid login credentials" ? "メールアドレスまたはパスワードが正しくありません" : e.message);
+    } finally { setLoading(false); }
+  };
   return (
     <AuthLayout title="発注者ログイン" subtitle="企業・発注代理店の方はこちらからログインしてください" type="buyer" navigate={navigate}>
       <div style={{ display:"flex", flexDirection:"column", gap:16 }}>
         <div>
           <label className="form-label">メールアドレス</label>
-          <input className="input-field" type="email" placeholder="company@example.com" value={email} onChange={e=>setEmail(e.target.value)} />
+          <input className="input-field" type="email" placeholder="company@example.com" value={email} onChange={e=>setEmail(e.target.value)} onKeyDown={e=>e.key==="Enter"&&handleLogin()} />
         </div>
         <div>
           <label className="form-label">パスワード</label>
-          <input className="input-field" type="password" placeholder="••••••••" value={pass} onChange={e=>setPass(e.target.value)} />
+          <input className="input-field" type="password" placeholder="••••••••" value={pass} onChange={e=>setPass(e.target.value)} onKeyDown={e=>e.key==="Enter"&&handleLogin()} />
           <div style={{ textAlign:"right", marginTop:6 }}><span style={{ color:"var(--gold)", fontSize:12, cursor:"pointer" }}>パスワードをお忘れですか？</span></div>
         </div>
-        <button className="btn-gold" style={{ width:"100%", padding:"13px", borderRadius:8, fontSize:14, marginTop:4 }} onClick={() => navigate("buyer-dashboard")}>ログイン</button>
+        {error && <div style={{ background:"#fef2f2", border:"1px solid #fecaca", borderRadius:8, padding:"8px 12px", color:"#dc2626", fontSize:12 }}>{error}</div>}
+        <button className="btn-gold" style={{ width:"100%", padding:"13px", borderRadius:8, fontSize:14, marginTop:4, opacity:loading?.6:1 }} onClick={handleLogin} disabled={loading}>{loading ? "ログイン中..." : "ログイン"}</button>
         <div style={{ textAlign:"center" }}>
           <span style={{ color:"var(--muted)", fontSize:13 }}>アカウントをお持ちでない方は </span>
           <span style={{ color:"var(--navy)", fontWeight:600, fontSize:13, cursor:"pointer", borderBottom:"1px solid var(--navy)" }} onClick={() => navigate("buyer-register")}>新規登録</span>
         </div>
-        <div style={{ background:"rgba(201,168,76,.08)", border:"1px solid rgba(201,168,76,.2)", borderRadius:8, padding:"8px 12px", color:"var(--muted)", fontSize:11, textAlign:"center" }}>⚠️ モックです。任意の入力でログインできます</div>
+        {isMock && <div style={{ background:"rgba(201,168,76,.08)", border:"1px solid rgba(201,168,76,.2)", borderRadius:8, padding:"8px 12px", color:"var(--muted)", fontSize:11, textAlign:"center" }}>⚠️ モックモード：Supabase未接続のため任意の入力でログインできます</div>}
       </div>
       <div style={{ marginTop:16, textAlign:"center" }}>
         <span style={{ color:"var(--muted)", fontSize:12, cursor:"pointer" }} onClick={() => navigate("seller-login")}>受注者の方はこちら →</span>
@@ -1559,7 +1626,27 @@ function BuyerLoginPage({ navigate }) {
 };
 function BuyerRegisterPage({ navigate }) {
   const [form,setForm]=useState({company:"",name:"",email:"",phone:"",postal:"",address:"",pass:"",role:"企業（広告主）"});
+  const [error,setError]=useState(""); const [loading,setLoading]=useState(false);
   const set=(k,v)=>setForm(f=>({...f,[k]:v}));
+  const isMock = !isSupabaseConfigured();
+  const handleRegister = async () => {
+    setError("");
+    if (!form.company || !form.name || !form.email || !form.phone || !form.postal || !form.address || !form.pass) { setError("必須項目をすべて入力してください"); return; }
+    if (form.pass.length < 8) { setError("パスワードは8文字以上で入力してください"); return; }
+    if (isMock) { navigate("buyer-dashboard"); return; }
+    setLoading(true);
+    try {
+      const buyerType = form.role === "企業（広告主）" ? "advertiser" : "agency";
+      const { error: authError } = await supabase.auth.signUp({
+        email: form.email, password: form.pass,
+        options: { data: { display_name: form.name, role: "buyer", company_name: form.company, buyer_type: buyerType, phone: form.phone, postal_code: form.postal, address: form.address } }
+      });
+      if (authError) throw authError;
+      navigate("buyer-dashboard");
+    } catch (e) {
+      setError(e.message === "User already registered" ? "このメールアドレスは既に登録されています" : e.message);
+    } finally { setLoading(false); }
+  };
   return (
     <AuthLayout title="発注者 新規登録" subtitle="企業・代理店として無料でアカウントを作成します" type="buyer" navigate={navigate}>
       <div style={{ display:"flex", flexDirection:"column", gap:13 }}>
@@ -1573,8 +1660,10 @@ function BuyerRegisterPage({ navigate }) {
           <div style={{ flex:1 }}><label className="form-label">住所 <span style={{ color:"#ef4444" }}>*</span></label><input className="input-field" placeholder="東京都千代田区丸の内1-1-1" value={form.address} onChange={e=>set("address",e.target.value)} /></div>
         </div>
         <div><label className="form-label">パスワード <span style={{ color:"#ef4444" }}>*</span></label><input className="input-field" type="password" placeholder="8文字以上" value={form.pass} onChange={e=>set("pass",e.target.value)} /></div>
-        <button className="btn-gold" style={{ width:"100%", padding:"13px", borderRadius:8, fontSize:14 }} onClick={() => navigate("buyer-dashboard")}>無料で登録する →</button>
+        {error && <div style={{ background:"#fef2f2", border:"1px solid #fecaca", borderRadius:8, padding:"8px 12px", color:"#dc2626", fontSize:12 }}>{error}</div>}
+        <button className="btn-gold" style={{ width:"100%", padding:"13px", borderRadius:8, fontSize:14, opacity:loading?.6:1 }} onClick={handleRegister} disabled={loading}>{loading ? "登録中..." : "無料で登録する →"}</button>
         <div style={{ textAlign:"center" }}><span style={{ color:"var(--muted)", fontSize:13 }}>すでにアカウントをお持ちの方は </span><span style={{ color:"var(--navy)", fontWeight:600, fontSize:13, cursor:"pointer", borderBottom:"1px solid var(--navy)" }} onClick={() => navigate("buyer-login")}>ログイン</span></div>
+        {isMock && <div style={{ background:"rgba(201,168,76,.08)", border:"1px solid rgba(201,168,76,.2)", borderRadius:8, padding:"8px 12px", color:"var(--muted)", fontSize:11, textAlign:"center" }}>⚠️ モックモード：Supabase未接続</div>}
       </div>
     </AuthLayout>
   );
@@ -1714,8 +1803,34 @@ function ProjectNewPage({ navigate }) {
           )}
         </div>
         <div style={{ display:"flex", gap:10, justifyContent:"flex-end" }}>
-          <button className="btn-ghost" style={{ padding:"11px 22px", borderRadius:8, fontSize:13 }} onClick={() => showToast("下書きを保存しました（モック）")}>下書き保存</button>
-          <button className="btn-gold" style={{ padding:"12px 30px", borderRadius:8, fontSize:14 }} onClick={() => { showToast("🎉 案件を公開しました！"); setTimeout(() => navigate("buyer-projects"), 1200); }}>✦ 募集を開始する</button>
+          <button className="btn-ghost" style={{ padding:"11px 22px", borderRadius:8, fontSize:13 }} onClick={async () => {
+            if (!isSupabaseConfigured()) { showToast("下書きを保存しました（モック）"); return; }
+            try {
+              const { data: { user } } = await supabase.auth.getUser();
+              await supabase.from("projects").insert({
+                buyer_id: user.id, title: form.name, description: form.description, type: "recruit", status: "draft",
+                platforms: form.platforms, format: form.format, reward_type: form.rewardType === "有償" ? "fixed" : "negotiable",
+                budget_min: parseInt(form.amount) || 0, budget_max: parseInt(form.amount) || 0,
+                post_deadline: form.postDate || null, application_deadline: form.appDeadline || null,
+                pr_notes: form.prNote, ng_notes: form.ngNote, vip_only: form.vipOnly,
+              });
+              showToast("✅ 下書きを保存しました");
+            } catch(e) { showToast("❌ 保存に失敗: " + e.message); }
+          }}>下書き保存</button>
+          <button className="btn-gold" style={{ padding:"12px 30px", borderRadius:8, fontSize:14 }} onClick={async () => {
+            if (!isSupabaseConfigured()) { showToast("🎉 案件を公開しました！"); setTimeout(() => navigate("buyer-projects"), 1200); return; }
+            try {
+              const { data: { user } } = await supabase.auth.getUser();
+              await supabase.from("projects").insert({
+                buyer_id: user.id, title: form.name, description: form.description, type: "recruit", status: "open",
+                platforms: form.platforms, format: form.format, reward_type: form.rewardType === "有償" ? "fixed" : "negotiable",
+                budget_min: parseInt(form.amount) || 0, budget_max: parseInt(form.amount) || 0,
+                post_deadline: form.postDate || null, application_deadline: form.appDeadline || null,
+                pr_notes: form.prNote, ng_notes: form.ngNote, vip_only: form.vipOnly,
+              });
+              showToast("🎉 案件を公開しました！"); setTimeout(() => navigate("buyer-projects"), 1200);
+            } catch(e) { showToast("❌ 公開に失敗: " + e.message); }
+          }}>✦ 募集を開始する</button>
         </div>
       </div>
     </BuyerShell>
@@ -1907,8 +2022,34 @@ function ProjectNewPage({ navigate }) {
 function ProjectListPage({ navigate }) {
   const [filter, setFilter] = useState("すべて");
   const [detailProj, setDetailProj] = useState(null);
+  const [projects, setProjects] = useState(DUMMY_PROJECTS);
+  const [projLoading, setProjLoading] = useState(false);
+  const isMock = !isSupabaseConfigured();
   const statusFilters = ["すべて","下書き","募集中","選定中","進行中","完了"];
-  const filtered = filter==="すべて" ? DUMMY_PROJECTS : DUMMY_PROJECTS.filter(p => p.status===filter);
+  // Load projects from Supabase
+  useEffect(() => {
+    if (isMock) return;
+    setProjLoading(true);
+    (async () => {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (!user) return;
+        const { data, error } = await supabase.from("projects").select("*").eq("buyer_id", user.id).order("created_at", { ascending: false });
+        if (error) throw error;
+        const statusMap = { draft:"下書き", open:"募集中", selecting:"選定中", in_progress:"進行中", delivering:"納品待ち", reviewing:"検収中", completed:"完了", cancelled:"キャンセル" };
+        const colorMap = { draft:"#6b7280", open:"#10b981", selecting:"#f59e0b", in_progress:"#3b82f6", delivering:"#8b5cf6", reviewing:"#f59e0b", completed:"#10b981", cancelled:"#ef4444" };
+        setProjects((data || []).map(p => ({
+          id: p.id, name: p.title, format: p.format || "オンライン", platforms: p.platforms || [],
+          postDate: p.post_deadline ? new Date(p.post_deadline).toLocaleDateString("ja-JP") : "", rewardType: p.reward_type === "fixed" ? "有償" : "無償",
+          amount: p.budget_max || 0, desc: p.description || "", prNote: p.pr_notes || "", ngNote: p.ng_notes || "",
+          status: statusMap[p.status] || p.status, statusColor: colorMap[p.status] || "#6b7280",
+          vipOnly: p.vip_only, applicants: p.applicant_count || 0, views: p.view_count || 0,
+        })));
+      } catch (e) { console.error("Project load error:", e); }
+      finally { setProjLoading(false); }
+    })();
+  }, []);
+  const filtered = filter==="すべて" ? projects : projects.filter(p => p.status===filter);
   return (
     <BuyerShell navigate={navigate} activePage="buyer-projects">
       {}
@@ -2142,6 +2283,7 @@ function DealDetailPage({ navigate }) {
   const [returnReason, setReturnReason] = useState("");
   const [toast, setToast] = useState("");
   const [deliveryStatus, setDeliveryStatus] = useState("pending");
+  const isMock = !isSupabaseConfigured();
   const showToast = msg => { setToast(msg); setTimeout(() => setToast(""), 2500); };
   const inf = INFLUENCERS[0];
   const STATUS_STEPS = [
@@ -2151,11 +2293,39 @@ function DealDetailPage({ navigate }) {
     { key:"検収中",   done:deliveryStatus==="approved", active:deliveryStatus!=="approved" },
     { key:"完了",     done:deliveryStatus==="approved" },
   ];
+  // Realtime chat subscription
+  useEffect(() => {
+    if (isMock) return;
+    let channel;
+    (async () => {
+      // For now we'd need a deal ID from URL params. Using placeholder.
+      // In production, get dealId from route params and load chat room.
+    })();
+    return () => { if (channel) supabase.removeChannel(channel); };
+  }, []);
   function sendMessage() {
     if (!input.trim()) return;
-    const masked = input.includes("@") && (input.includes(".com")||input.includes(".jp")||input.includes(".net"));
-    setMessages(prev => [...prev, { id:Date.now(), role:"buyer", text:input, time:new Date().toLocaleString("ja-JP",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}), masked }]);
-    setInput("");
+    if (isMock) {
+      const masked = input.includes("@") && (input.includes(".com")||input.includes(".jp")||input.includes(".net"));
+      setMessages(prev => [...prev, { id:Date.now(), role:"buyer", text:input, time:new Date().toLocaleString("ja-JP",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}), masked }]);
+      setInput("");
+      return;
+    }
+    // Real mode: send via Supabase
+    (async () => {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        // Anti-jump masking is done server-side via the API
+        const { error } = await supabase.from("chat_messages").insert({
+          room_id: null, // Would come from deal context
+          sender_id: user.id,
+          content: input,
+        });
+        if (error) throw error;
+        setMessages(prev => [...prev, { id:Date.now(), role:"buyer", text:input, time:new Date().toLocaleString("ja-JP",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}), masked:false }]);
+        setInput("");
+      } catch (e) { showToast("❌ メッセージ送信に失敗しました"); }
+    })();
   };
   return (
     <BuyerShell navigate={navigate} activePage="buyer-deals">
@@ -2432,6 +2602,7 @@ function BuyerProfilePage({ navigate, profile }) {
 };
 function BuyerSettingsPage({ navigate, profile: profileProp, setProfile: setProfileProp }) {
   const [tab, setTab] = useState("profile");
+  const isMock = !isSupabaseConfigured();
   const [profile, setProfile] = useState({ company:"株式会社サンプル", name:"山田 太郎", email:"yamada@sample.co.jp", phone:"03-1234-5678", postal:"100-0001", address:"東京都千代田区丸の内1-1-1", role:"企業（広告主）" });
   const [notifs, setNotifs] = useState({ dealMsg:true, dealStatus:true, appNew:true, appSelected:false, reviewNew:true, system:true });
   const [members] = useState([
@@ -2441,9 +2612,48 @@ function BuyerSettingsPage({ navigate, profile: profileProp, setProfile: setProf
   ]);
   const [plan] = useState({ name:"Businessプラン", price:29800, renewal:"2026-04-01", maxMembers:5 });
   const [toast, setToast] = useState("");
+  const [saving, setSaving] = useState(false);
   const showToast = msg => { setToast(msg); setTimeout(() => setToast(""), 2500); };
   const setPF = (k,v) => setProfile(f=>({...f,[k]:v}));
   const setNF = (k,v) => setNotifs(f=>({...f,[k]:v}));
+  // Load profile from Supabase
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      const { data } = await supabase.from("profiles").select("*").eq("id", user.id).single();
+      if (data) {
+        setProfile({ company: data.company_name||"", name: data.display_name||"", email: data.email||"", phone: data.phone||"", postal: data.postal_code||"", address: data.address||"", role: data.buyer_type==="agency"?"発注代理店":"企業（広告主）" });
+      }
+      const { data: nPrefs } = await supabase.from("notification_preferences").select("*").eq("user_id", user.id).single();
+      if (nPrefs) { setNotifs({ dealMsg:nPrefs.deal_message, dealStatus:nPrefs.deal_status, appNew:nPrefs.application_new, appSelected:nPrefs.application_selected, reviewNew:nPrefs.review_new, system:nPrefs.system_notice }); }
+    })();
+  }, []);
+  const handleSaveProfile = async () => {
+    if (isMock) { showToast("✅ プロフィールを更新しました"); return; }
+    setSaving(true);
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      const { error } = await supabase.from("profiles").update({
+        company_name: profile.company, display_name: profile.name, phone: profile.phone, postal_code: profile.postal, address: profile.address,
+      }).eq("id", user.id);
+      if (error) throw error;
+      if (setProfileProp) setProfileProp(prev => ({ ...prev, company: profile.company, name: profile.name, phone: profile.phone, postal: profile.postal, address: profile.address }));
+      showToast("✅ プロフィールを更新しました");
+    } catch (e) { showToast("❌ 保存に失敗しました: " + e.message); }
+    finally { setSaving(false); }
+  };
+  const handleSaveNotifs = async () => {
+    if (isMock) { showToast("✅ 通知設定を更新しました"); return; }
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      await supabase.from("notification_preferences").upsert({
+        user_id: user.id, deal_message: notifs.dealMsg, deal_status: notifs.dealStatus, application_new: notifs.appNew, application_selected: notifs.appSelected, review_new: notifs.reviewNew, system_notice: notifs.system,
+      });
+      showToast("✅ 通知設定を更新しました");
+    } catch (e) { showToast("❌ 保存に失敗しました"); }
+  };
   const TABS = [
     { key:"profile",  icon:"👤", label:"プロフィール" },
     { key:"org",      icon:"🏢", label:"組織・メンバー" },
@@ -2495,7 +2705,7 @@ function BuyerSettingsPage({ navigate, profile: profileProp, setProfile: setProf
                 <div className="gold-divider" style={{ margin:"20px 0" }} />
                 <div style={{ display:"flex", justifyContent:"flex-end", gap:10 }}>
                   <button className="btn-ghost" style={{ padding:"9px 20px", borderRadius:7, fontSize:13 }}>変更を破棄</button>
-                  <button className="btn-gold" style={{ padding:"9px 22px", borderRadius:7, fontSize:13 }} onClick={() => showToast("✅ プロフィールを更新しました")}>保存する</button>
+                  <button className="btn-gold" style={{ padding:"9px 22px", borderRadius:7, fontSize:13, opacity:saving?.6:1 }} onClick={handleSaveProfile} disabled={saving}>{saving ? "保存中..." : "保存する"}</button>
                 </div>
               </div>
             )}
@@ -3481,18 +3691,34 @@ function ScreenMapPage({ navigate }) {
 }
 function SellerLoginPage({ navigate }) {
   const [email,setEmail]=useState(""); const [pass,setPass]=useState("");
+  const [error,setError]=useState(""); const [loading,setLoading]=useState(false);
+  const isMock = !isSupabaseConfigured();
+  const handleLogin = async () => {
+    setError("");
+    if (!email || !pass) { setError("メールアドレスとパスワードを入力してください"); return; }
+    if (isMock) { navigate("seller-dashboard"); return; }
+    setLoading(true);
+    try {
+      const { error: authError } = await supabase.auth.signInWithPassword({ email, password: pass });
+      if (authError) throw authError;
+      navigate("seller-dashboard");
+    } catch (e) {
+      setError(e.message === "Invalid login credentials" ? "メールアドレスまたはパスワードが正しくありません" : e.message);
+    } finally { setLoading(false); }
+  };
   return (
     <AuthLayout title="受注者ログイン" subtitle="インフルエンサー・事務所の方はこちらからログインしてください" type="seller" navigate={navigate}>
       <div style={{ display:"flex", flexDirection:"column", gap:16 }}>
-        <div><label className="form-label">メールアドレス</label><input className="input-field" type="email" placeholder="influencer@example.com" value={email} onChange={e=>setEmail(e.target.value)} /></div>
+        <div><label className="form-label">メールアドレス</label><input className="input-field" type="email" placeholder="influencer@example.com" value={email} onChange={e=>setEmail(e.target.value)} onKeyDown={e=>e.key==="Enter"&&handleLogin()} /></div>
         <div>
           <label className="form-label">パスワード</label>
-          <input className="input-field" type="password" placeholder="••••••••" value={pass} onChange={e=>setPass(e.target.value)} />
+          <input className="input-field" type="password" placeholder="••••••••" value={pass} onChange={e=>setPass(e.target.value)} onKeyDown={e=>e.key==="Enter"&&handleLogin()} />
           <div style={{ textAlign:"right", marginTop:6 }}><span style={{ color:"var(--gold)", fontSize:12, cursor:"pointer" }}>パスワードをお忘れですか？</span></div>
         </div>
-        <button className="btn-gold" style={{ width:"100%", padding:"13px", borderRadius:8, fontSize:14, marginTop:4 }} onClick={() => navigate("seller-dashboard")}>ログイン</button>
+        {error && <div style={{ background:"#fef2f2", border:"1px solid #fecaca", borderRadius:8, padding:"8px 12px", color:"#dc2626", fontSize:12 }}>{error}</div>}
+        <button className="btn-gold" style={{ width:"100%", padding:"13px", borderRadius:8, fontSize:14, marginTop:4, opacity:loading?.6:1 }} onClick={handleLogin} disabled={loading}>{loading ? "ログイン中..." : "ログイン"}</button>
         <div style={{ textAlign:"center" }}><span style={{ color:"var(--muted)", fontSize:13 }}>アカウントをお持ちでない方は </span><span style={{ color:"var(--navy)", fontWeight:600, fontSize:13, cursor:"pointer", borderBottom:"1px solid var(--navy)" }} onClick={() => navigate("seller-register")}>新規登録</span></div>
-        <div style={{ background:"rgba(201,168,76,.08)", border:"1px solid rgba(201,168,76,.2)", borderRadius:8, padding:"8px 12px", color:"var(--muted)", fontSize:11, textAlign:"center" }}>⚠️ モックです。任意の入力でログインできます</div>
+        {isMock && <div style={{ background:"rgba(201,168,76,.08)", border:"1px solid rgba(201,168,76,.2)", borderRadius:8, padding:"8px 12px", color:"var(--muted)", fontSize:11, textAlign:"center" }}>⚠️ モックモード：Supabase未接続のため任意の入力でログインできます</div>}
       </div>
       <div style={{ marginTop:16, textAlign:"center" }}><span style={{ color:"var(--muted)", fontSize:12, cursor:"pointer" }} onClick={() => navigate("buyer-login")}>← 発注者の方はこちら</span></div>
     </AuthLayout>
@@ -3500,7 +3726,27 @@ function SellerLoginPage({ navigate }) {
 };
 function SellerRegisterPage({ navigate }) {
   const [form,setForm]=useState({name:"",email:"",phone:"",postal:"",address:"",pass:"",type:"個人インフルエンサー"});
+  const [error,setError]=useState(""); const [loading,setLoading]=useState(false);
   const set=(k,v)=>setForm(f=>({...f,[k]:v}));
+  const isMock = !isSupabaseConfigured();
+  const handleRegister = async () => {
+    setError("");
+    if (!form.name || !form.email || !form.phone || !form.pass) { setError("必須項目をすべて入力してください"); return; }
+    if (form.pass.length < 8) { setError("パスワードは8文字以上で入力してください"); return; }
+    if (isMock) { navigate("seller-dashboard"); return; }
+    setLoading(true);
+    try {
+      const sellerType = form.type === "個人インフルエンサー" ? "individual" : "agency";
+      const { error: authError } = await supabase.auth.signUp({
+        email: form.email, password: form.pass,
+        options: { data: { display_name: form.name, role: "seller", seller_type: sellerType, phone: form.phone, postal_code: form.postal, address: form.address } }
+      });
+      if (authError) throw authError;
+      navigate("seller-dashboard");
+    } catch (e) {
+      setError(e.message === "User already registered" ? "このメールアドレスは既に登録されています" : e.message);
+    } finally { setLoading(false); }
+  };
   return (
     <AuthLayout title="受注者 新規登録" subtitle="インフルエンサー・事務所として無料でアカウントを作成します" type="seller" navigate={navigate}>
       <div style={{ display:"flex", flexDirection:"column", gap:13 }}>
@@ -3517,8 +3763,10 @@ function SellerRegisterPage({ navigate }) {
           <div style={{ fontSize:10, color:"var(--muted)", lineHeight:1.6 }}>住所はオプションです。初回出金前のKYC（本人確認）時に改めてご確認いたします。登録した住所は運営のみが閲覧でき、他のユーザーには公開されません。</div>
         </div>
         <div><label className="form-label">パスワード <span style={{ color:"#ef4444" }}>*</span></label><input className="input-field" type="password" placeholder="8文字以上" value={form.pass} onChange={e=>set("pass",e.target.value)} /></div>
-        <button className="btn-gold" style={{ width:"100%", padding:"13px", borderRadius:8, fontSize:14 }} onClick={() => navigate("seller-dashboard")}>無料で登録する →</button>
+        {error && <div style={{ background:"#fef2f2", border:"1px solid #fecaca", borderRadius:8, padding:"8px 12px", color:"#dc2626", fontSize:12 }}>{error}</div>}
+        <button className="btn-gold" style={{ width:"100%", padding:"13px", borderRadius:8, fontSize:14, opacity:loading?.6:1 }} onClick={handleRegister} disabled={loading}>{loading ? "登録中..." : "無料で登録する →"}</button>
         <div style={{ textAlign:"center" }}><span style={{ color:"var(--muted)", fontSize:13 }}>すでにアカウントをお持ちの方は </span><span style={{ color:"var(--navy)", fontWeight:600, fontSize:13, cursor:"pointer", borderBottom:"1px solid var(--navy)" }} onClick={() => navigate("seller-login")}>ログイン</span></div>
+        {isMock && <div style={{ background:"rgba(201,168,76,.08)", border:"1px solid rgba(201,168,76,.2)", borderRadius:8, padding:"8px 12px", color:"var(--muted)", fontSize:11, textAlign:"center" }}>⚠️ モックモード：Supabase未接続</div>}
       </div>
     </AuthLayout>
   );
@@ -3839,8 +4087,54 @@ function SellerProfilePage({ navigate }) {
   const [form, setForm] = useState(SELLER_PROFILE_INIT);
   const [toast, setToast] = useState("");
   const [badgeModal, setBadgeModal] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const isMock = !isSupabaseConfigured();
   const showToast = msg => { setToast(msg); setTimeout(() => setToast(""), 2500); };
   const set = (k, v) => setForm(f => ({...f, [k]:v}));
+  // Load seller profile from Supabase
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      const { data } = await supabase.from("profiles").select("*").eq("id", user.id).single();
+      if (data) {
+        const p = data.platforms || [];
+        const ig = p.find(x => x.platform === "instagram") || {};
+        const tt = p.find(x => x.platform === "tiktok") || {};
+        const yt = p.find(x => x.platform === "youtube") || {};
+        const x = p.find(x => x.platform === "x") || {};
+        setForm(prev => ({
+          ...prev, name: data.display_name||prev.name, handle: data.handle||prev.handle, bio: data.bio||prev.bio,
+          igUrl: ig.url||"", ttUrl: tt.url||"", ytUrl: yt.url||"", xUrl: x.url||"",
+          igFollowers: String(ig.followers||""), igEng: String(ig.engagement||""),
+          ttFollowers: String(tt.followers||""), ttEng: String(tt.engagement||""),
+          ytFollowers: String(yt.followers||""), ytEng: String(yt.engagement||""),
+          xFollowers: String(x.followers||""), xEng: String(x.engagement||""),
+          genres: data.genres||prev.genres,
+          privacy: data.privacy_settings||prev.privacy,
+        }));
+      }
+    })();
+  }, []);
+  const handleSaveProfile = async () => {
+    if (isMock) { showToast("✅ プロフィールを保存しました"); return; }
+    setSaving(true);
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      const platforms = [];
+      if (form.igUrl || form.igFollowers) platforms.push({ platform:"instagram", url:form.igUrl, followers:parseInt(form.igFollowers)||0, engagement:parseFloat(form.igEng)||0 });
+      if (form.ttUrl || form.ttFollowers) platforms.push({ platform:"tiktok", url:form.ttUrl, followers:parseInt(form.ttFollowers)||0, engagement:parseFloat(form.ttEng)||0 });
+      if (form.ytUrl || form.ytFollowers) platforms.push({ platform:"youtube", url:form.ytUrl, followers:parseInt(form.ytFollowers)||0, engagement:parseFloat(form.ytEng)||0 });
+      if (form.xUrl || form.xFollowers) platforms.push({ platform:"x", url:form.xUrl, followers:parseInt(form.xFollowers)||0, engagement:parseFloat(form.xEng)||0 });
+      const { error } = await supabase.from("profiles").update({
+        display_name: form.name, handle: form.handle, bio: form.bio, platforms, genres: form.genres, privacy_settings: form.privacy,
+      }).eq("id", user.id);
+      if (error) throw error;
+      showToast("✅ プロフィールを保存しました");
+    } catch (e) { showToast("❌ 保存に失敗しました: " + e.message); }
+    finally { setSaving(false); }
+  };
   const ALL_GENRES = ["美容・コスメ","スキンケア","ファッション","グルメ","料理・レシピ","旅行・ホテル","ライフスタイル","フィットネス","スポーツ","ヘルス・ウェルネス","テック・ガジェット","ゲーム","エンタメ・芸能","音楽","BtoB","育児・子育て","ペット","ビジネス・マネー","教育","アウトドア","インテリア・DIY","アート・クリエイティブ","車・バイク","その他"];
   const PRIVACY_OPTS = ["公開","取引先のみ","非公開"];
   const toggleGenre = g => set("genres", form.genres.includes(g) ? form.genres.filter(x=>x!==g) : [...form.genres, g]);
@@ -3973,7 +4267,7 @@ function SellerProfilePage({ navigate }) {
         </SectionCard>
         <div style={{ display:"flex", gap:10, justifyContent:"flex-end", paddingBottom:36 }}>
           <button className="btn-ghost" style={{ padding:"11px 22px", borderRadius:8, fontSize:13 }} onClick={() => navigate("seller-dashboard")}>キャンセル</button>
-          <button className="btn-gold" style={{ padding:"12px 28px", borderRadius:8, fontSize:14 }} onClick={() => showToast("✅ プロフィールを保存しました")}>変更を保存する</button>
+          <button className="btn-gold" style={{ padding:"12px 28px", borderRadius:8, fontSize:14, opacity:saving?.6:1 }} onClick={handleSaveProfile} disabled={saving}>{saving ? "保存中..." : "変更を保存する"}</button>
         </div>
       </div>
     </SellerShell>
@@ -3984,8 +4278,21 @@ function SellerProductsPage({ navigate }) {
   const [showForm, setShowForm] = useState(false);
   const [newProd, setNewProd] = useState({ platform:"Instagram", type:"フィード", name:"", price:"", desc:"", delivery:"7", otherNote:"" });
   const [toast, setToast] = useState("");
+  const isMock = !isSupabaseConfigured();
   const showToast = msg => { setToast(msg); setTimeout(() => setToast(""), 2500); };
   const setN = (k,v) => setNewProd(f => ({...f,[k]:v}));
+  // Load products from Supabase
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      const { data } = await supabase.from("products").select("*").eq("seller_id", user.id).order("created_at", { ascending: false });
+      if (data && data.length) {
+        setProducts(data.map(p => ({ id: p.id, platform: p.platform, type: p.type, name: p.name, price: p.price, desc: p.description, delivery: p.delivery_days, published: p.published })));
+      }
+    })();
+  }, []);
   const PLATFORM_TYPES = {
     Instagram: ["フィード","リール","ストーリーズ"],
     TikTok:    [],  // 動画のみなので選択不要
@@ -4002,15 +4309,37 @@ function SellerProductsPage({ navigate }) {
     const types = PLATFORM_TYPES[plat] || [];
     setNewProd(f => ({...f, platform:plat, type: types.length > 0 ? types[0] : plat==="TikTok"||plat==="YouTube" ? "動画" : ""}));
   };
-  function addProduct() {
+  async function addProduct() {
     if (!newProd.name || !newProd.price) { showToast("⚠️ 商品名と価格は必須です"); return; }
     if (isOther && !newProd.otherNote) { showToast("⚠️ 媒体の詳細を入力してください"); return; }
-    setProducts(p => [...p, { id:"sp"+Date.now(), ...newProd, price:Number(newProd.price), delivery:Number(newProd.delivery), published:true }]);
+    if (!isMock) {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        const { data, error } = await supabase.from("products").insert({
+          seller_id: user.id, name: newProd.name, platform: newProd.platform.toLowerCase(),
+          type: newProd.type || "post", price: Number(newProd.price),
+          description: newProd.desc, delivery_days: Number(newProd.delivery), published: true,
+        }).select().single();
+        if (error) throw error;
+        setProducts(p => [...p, { id: data.id, ...newProd, price: Number(newProd.price), delivery: Number(newProd.delivery), published: true }]);
+      } catch (e) { showToast("❌ 追加に失敗: " + e.message); return; }
+    } else {
+      setProducts(p => [...p, { id:"sp"+Date.now(), ...newProd, price:Number(newProd.price), delivery:Number(newProd.delivery), published:true }]);
+    }
     setNewProd({ platform:"Instagram", type:"フィード", name:"", price:"", desc:"", delivery:"7", otherNote:"" });
     setShowForm(false);
     showToast("✅ 広告枠を追加しました");
   };
-  const togglePublish = id => setProducts(p => p.map(x => x.id===id?{...x,published:!x.published}:x));
+  const togglePublish = async (id) => {
+    const prod = products.find(x => x.id === id);
+    if (!prod) return;
+    if (!isMock) {
+      try {
+        await supabase.from("products").update({ published: !prod.published }).eq("id", id);
+      } catch (e) { showToast("❌ 更新に失敗しました"); return; }
+    }
+    setProducts(p => p.map(x => x.id===id?{...x,published:!x.published}:x));
+  };
   return (
     <SellerShell navigate={navigate} activePage="seller-products">
       {toast && <Toast msg={toast} />}
@@ -5252,6 +5581,8 @@ function SellerReportsListPage({ navigate }) {
 function SellerSettingsPage({ navigate }) {
   const [tab, setTab] = useState("account");
   const [toast, setToast] = useState("");
+  const [saving, setSaving] = useState(false);
+  const isMock = !isSupabaseConfigured();
   const showToast = msg => { setToast(msg); setTimeout(() => setToast(""), 2500); };
   const [account, setAccount] = useState({
     name: "nanase",
@@ -5266,6 +5597,33 @@ function SellerSettingsPage({ navigate }) {
     birthYear: "1999",
   });
   const setAF = (k, v) => setAccount(p => ({ ...p, [k]: v }));
+  // Load seller profile from Supabase
+  useEffect(() => {
+    if (isMock) return;
+    (async () => {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
+      const { data } = await supabase.from("profiles").select("*").eq("id", user.id).single();
+      if (data) {
+        setAccount({ name: data.display_name||"", handle: data.handle||"", realName: "", email: data.email||"", phone: data.phone||"", bio: data.bio||"", category: (data.genres||[])[0]||"", prefecture: data.location||"", gender: data.gender==="male"?"男性":data.gender==="female"?"女性":"その他", birthYear: data.age ? String(new Date().getFullYear() - data.age) : "" });
+      }
+    })();
+  }, []);
+  const handleSaveAccount = async () => {
+    if (isMock) { showToast("✅ アカウント情報を保存しました"); return; }
+    setSaving(true);
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      const genderMap = {"男性":"male","女性":"female","その他":"other"};
+      const { error } = await supabase.from("profiles").update({
+        display_name: account.name, handle: account.handle, bio: account.bio, phone: account.phone, location: account.prefecture,
+        gender: genderMap[account.gender]||"undisclosed", age: account.birthYear ? new Date().getFullYear() - parseInt(account.birthYear) : null,
+      }).eq("id", user.id);
+      if (error) throw error;
+      showToast("✅ アカウント情報を保存しました");
+    } catch (e) { showToast("❌ 保存に失敗しました: " + e.message); }
+    finally { setSaving(false); }
+  };
   const [availability, setAvailability] = useState("対応可");
   const [availNote, setAvailNote] = useState("現在積極的にお仕事募集中です！");
   const [acceptScout, setAcceptScout] = useState(true);
@@ -5449,7 +5807,7 @@ function SellerSettingsPage({ navigate }) {
                     </div>
                   </div>
                 </Section>
-                <button className="btn-gold" style={{ padding: "11px 28px", borderRadius: 8, fontSize: 14 }} onClick={() => showToast("✅ アカウント情報を保存しました")}>変更を保存する</button>
+                <button className="btn-gold" style={{ padding: "11px 28px", borderRadius: 8, fontSize: 14, opacity:saving?.6:1 }} onClick={handleSaveAccount} disabled={saving}>{saving ? "保存中..." : "変更を保存する"}</button>
               </div>
             )}
             {}

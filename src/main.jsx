@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { BrowserRouter, Routes, Route, Link } from 'react-router-dom'
+import { AuthProvider } from './contexts/AuthContext'
 import CustomerApp from '../VIPキャスティング_顧客用画面.jsx'
 import AdminApp from '../VIPキャスティング管理者画面.jsx'
 
@@ -75,12 +76,14 @@ function Home() {
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
-    <BrowserRouter>
-      <Routes>
-        <Route path="/" element={<Home />} />
-        <Route path="/customer" element={<CustomerApp />} />
-        <Route path="/admin" element={<AdminApp />} />
-      </Routes>
-    </BrowserRouter>
+    <AuthProvider>
+      <BrowserRouter>
+        <Routes>
+          <Route path="/" element={<Home />} />
+          <Route path="/customer" element={<CustomerApp />} />
+          <Route path="/admin" element={<AdminApp />} />
+        </Routes>
+      </BrowserRouter>
+    </AuthProvider>
   </React.StrictMode>
 )
